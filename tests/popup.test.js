@@ -7,6 +7,29 @@ import { createChromeMock } from './chrome-mock.js';
 const POPUP_HTML = `
   <label><input type="checkbox" id="crawlMode"> Crawl sub-pages</label>
   <p id="crawlWarning" hidden>Crawl opens each link on this site. A link can change your account or log you out.</p>
+  <div id="crawlSettings" class="inactive" data-active="false">
+    <p class="crawl-settings-label">Crawl options (active when Crawl sub-pages is checked)</p>
+    <input type="number" id="maxPages" value="50">
+    <input type="number" id="maxDepth" value="0" min="0" max="20">
+    <input type="number" id="concurrency" value="3">
+    <input type="number" id="delay" value="0">
+  </div>
+  <button id="startButton">Start</button>
+  <button id="stopButton" disabled>Stop</button>
+  <button id="copyButton" disabled>Copy Markdown</button>
+  <button id="clearLogButton">Clear Log</button>
+  <div id="status" aria-live="polite">Ready</div>
+  <div id="progress">
+    <span id="processed">0</span>
+    <span id="total">0</span>
+    <span id="failed">0</span>
+    <progress id="progressBar" value="0" max="1"></progress>
+  </div>
+  <div id="debugLog"></div>
+`;
+
+const MINIMAL_POPUP_HTML = `
+  <input type="checkbox" id="crawlMode">
   <input type="number" id="maxPages" value="50">
   <input type="number" id="concurrency" value="3">
   <input type="number" id="delay" value="0">
@@ -38,8 +61,8 @@ async function flushPopupClick() {
   });
 }
 
-function loadPopup(chromeApi) {
-  const dom = new JSDOM(`<!doctype html><body>${POPUP_HTML}</body>`, {
+function loadPopup(chromeApi, html = POPUP_HTML) {
+  const dom = new JSDOM(`<!doctype html><body>${html}</body>`, {
     url: 'https://example.com/',
   });
   initPopup(dom.window.document, chromeApi);
@@ -68,6 +91,7 @@ describe('popup controls', () => {
         .getElementById('status')
         .textContent.includes('Error starting task: A task already exists for this tab')
     );
+    assert.ok(document.getElementById('status').classList.contains('status-error'));
     assert.ok(
       document
         .getElementById('debugLog')
@@ -75,11 +99,13 @@ describe('popup controls', () => {
     );
   });
 
-  test('switches to running state when start succeeds', async () => {
+  test('switches to running state and forwards maxDepth when start succeeds', async () => {
     sendMessageResponse(chromeApi, { success: true });
     const dom = await loadPopup(chromeApi);
     const { document } = dom.window;
 
+    document.getElementById('crawlMode').checked = true;
+    document.getElementById('maxDepth').value = '4';
     document.getElementById('startButton').click();
     await flushPopupClick();
 
@@ -95,9 +121,55 @@ describe('popup controls', () => {
       ],
     });
     assert.equal(typeof request[1], 'function');
+
+    const startCall = chromeApi.runtime.sendMessage.mock.calls.find(
+      (call) => call.arguments[0]?.action === 'start'
+    );
+    assert.equal(startCall.arguments[0].settings.maxDepth, 4);
+    assert.equal(startCall.arguments[0].settings.crawlMode, true);
   });
 
-  test('does not send start when site access is denied', async () => {
+  test('locks Start immediately against double-click during permission and start roundtrip', async () => {
+    let finishPermission;
+    let finishStart;
+    chromeApi.permissions.request.mock.mockImplementation((_permissions, callback) => {
+      finishPermission = () => callback(true);
+    });
+    chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
+      if (message?.action === 'status') {
+        callback({ success: true, running: false });
+        return undefined;
+      }
+      if (message?.action === 'start') {
+        finishStart = () => callback({ success: false, error: 'Start rejected' });
+        return undefined;
+      }
+      callback({ success: true });
+      return undefined;
+    });
+
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+    const startButton = document.getElementById('startButton');
+
+    startButton.click();
+    assert.equal(startButton.disabled, true);
+    startButton.dispatchEvent(new dom.window.MouseEvent('click'));
+    assert.equal(chromeApi.permissions.request.mock.calls.length, 1);
+
+    finishPermission();
+    startButton.dispatchEvent(new dom.window.MouseEvent('click'));
+    const starts = chromeApi.runtime.sendMessage.mock.calls.filter(
+      (call) => call.arguments[0]?.action === 'start'
+    );
+    assert.equal(starts.length, 1);
+
+    finishStart();
+    assert.equal(startButton.disabled, false);
+    assert.equal(document.getElementById('stopButton').disabled, true);
+  });
+
+  test('does not send start when site access is denied and re-enables Start', async () => {
     sendMessageResponse(chromeApi, { success: true });
     chromeApi.permissions.request.mock.mockImplementation((_permissions, callback) => {
       callback(false);
@@ -113,6 +185,7 @@ describe('popup controls', () => {
     );
     assert.equal(starts.length, 0);
     assert.equal(document.getElementById('status').textContent, 'Site access was not granted');
+    assert.ok(document.getElementById('status').classList.contains('status-warning'));
     assert.equal(document.getElementById('startButton').disabled, false);
   });
 
@@ -169,11 +242,20 @@ describe('popup controls', () => {
     assert.equal(document.getElementById('startButton').disabled, true);
   });
 
-  test('restores a running task when the popup opens', async () => {
+  test('restores a running task including progress, failures, logs, and disabled copy button', async () => {
     chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
       const response =
         message?.action === 'status'
-          ? { success: true, running: true, status: 'Scraping', processed: 2, total: 50 }
+          ? {
+              success: true,
+              running: true,
+              status: 'Scraping',
+              processed: 2,
+              total: 50,
+              failed: 1,
+              logs: ['Captured https://example.com/a', 'Failed https://example.com/b'],
+              hasMarkdown: false,
+            }
           : { success: true };
       if (typeof callback === 'function') {
         callback(response);
@@ -186,24 +268,101 @@ describe('popup controls', () => {
     assert.equal(document.getElementById('startButton').disabled, true);
     assert.equal(document.getElementById('stopButton').disabled, false);
     assert.equal(document.getElementById('status').textContent, 'Scraping');
+    assert.ok(document.getElementById('status').classList.contains('status-running'));
     assert.equal(document.getElementById('processed').textContent, '2');
     assert.equal(document.getElementById('total').textContent, '50');
+    assert.equal(document.getElementById('failed').textContent, '1');
+    assert.equal(document.getElementById('progressBar').value, 2);
+    assert.equal(document.getElementById('progressBar').max, 50);
+    assert.equal(document.getElementById('copyButton').disabled, true);
+    assert.ok(
+      document.getElementById('debugLog').textContent.includes('Captured https://example.com/a')
+    );
   });
 
-  test('shows the crawl warning only while crawl is checked', async () => {
+  test('restores completed summary and copy button state when popup reopens', async () => {
+    chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
+      const response =
+        message?.action === 'status'
+          ? {
+              success: true,
+              running: false,
+              status: 'Scraping complete example.md',
+              processed: 3,
+              total: 3,
+              failed: 1,
+              logs: ['Captured https://example.com', 'Download started: example.md'],
+              hasMarkdown: true,
+            }
+          : { success: true };
+      callback(response);
+      return undefined;
+    });
+
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+
+    assert.equal(document.getElementById('startButton').disabled, false);
+    assert.equal(document.getElementById('stopButton').disabled, true);
+    assert.equal(document.getElementById('status').textContent, 'Scraping complete example.md');
+    assert.ok(document.getElementById('status').classList.contains('status-success'));
+    assert.equal(document.getElementById('processed').textContent, '3');
+    assert.equal(document.getElementById('total').textContent, '3');
+    assert.equal(document.getElementById('failed').textContent, '1');
+    assert.equal(document.getElementById('progressBar').value, 3);
+    assert.equal(document.getElementById('progressBar').max, 3);
+    assert.equal(document.getElementById('copyButton').disabled, false);
+    assert.ok(
+      document.getElementById('debugLog').textContent.includes('Download started: example.md')
+    );
+  });
+
+  test('keeps copyButton disabled with helpful tooltip when completed output is too large', async () => {
+    chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
+      callback(
+        message?.action === 'status'
+          ? {
+              success: true,
+              running: false,
+              status: 'Scraping complete huge.md',
+              processed: 20,
+              total: 20,
+              failed: 0,
+              logs: [],
+              hasMarkdown: false,
+            }
+          : { success: true }
+      );
+      return undefined;
+    });
+
+    const dom = await loadPopup(chromeApi);
+    const copyButton = dom.window.document.getElementById('copyButton');
+
+    assert.equal(copyButton.disabled, true);
+    assert.match(copyButton.title, /too large/i);
+  });
+
+  test('shows the crawl warning and activates crawlSettings only while crawl is checked', async () => {
     sendMessageResponse(chromeApi, { success: true });
     const dom = await loadPopup(chromeApi);
     const { document } = dom.window;
 
     const warning = document.getElementById('crawlWarning');
+    const crawlSettings = document.getElementById('crawlSettings');
+    assert.equal(document.getElementById('crawlMode').checked, false);
     assert.equal(warning.hidden, true);
+    assert.ok(crawlSettings.classList.contains('inactive'));
+
     document.getElementById('crawlMode').checked = true;
     document.getElementById('crawlMode').dispatchEvent(new dom.window.Event('change'));
     assert.equal(warning.hidden, false);
+    assert.equal(crawlSettings.classList.contains('inactive'), false);
+    assert.equal(crawlSettings.dataset.active, 'true');
     assert.ok(warning.textContent.includes('A link can change your account or log you out.'));
   });
 
-  test('keeps start disabled after stop until the task is done', async () => {
+  test('keeps start disabled after stop until the task is done and updates progress/copy', async () => {
     sendMessageResponse(chromeApi, { success: true });
     const dom = await loadPopup(chromeApi);
     const { document } = dom.window;
@@ -219,15 +378,41 @@ describe('popup controls', () => {
 
     const port = chromeApi.runtime.connect.mock.calls.at(-1).result;
     const listener = port.onMessage.addListener.mock.calls[0].arguments[0];
-    listener({ done: true, status: 'Stopped. Saved 1 page(s).' });
+    listener({
+      done: true,
+      status: 'Stopped. Saved 1 page(s).',
+      processed: 1,
+      total: 1,
+      failed: 2,
+      hasMarkdown: true,
+    });
 
     assert.equal(document.getElementById('status').textContent, 'Stopped. Saved 1 page(s).');
+    assert.ok(document.getElementById('status').classList.contains('status-warning'));
     assert.equal(document.getElementById('startButton').disabled, false);
     assert.equal(document.getElementById('stopButton').disabled, true);
+    assert.equal(document.getElementById('failed').textContent, '2');
+    assert.equal(document.getElementById('progressBar').value, 1);
+    assert.equal(document.getElementById('copyButton').disabled, false);
   });
 
-  test('keeps running state when stop fails', async () => {
+  test('resets to Ready when stop returns No active task', async () => {
     sendMessageResponse(chromeApi, { success: false, error: 'No active task' });
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+
+    document.getElementById('startButton').disabled = true;
+    document.getElementById('stopButton').disabled = false;
+    document.getElementById('stopButton').click();
+    await flushPopupClick();
+
+    assert.equal(document.getElementById('startButton').disabled, false);
+    assert.equal(document.getElementById('stopButton').disabled, true);
+    assert.equal(document.getElementById('status').textContent, 'Ready');
+  });
+
+  test('keeps running state when stop fails with another error', async () => {
+    sendMessageResponse(chromeApi, { success: false, error: 'Background busy' });
     const dom = await loadPopup(chromeApi);
     const { document } = dom.window;
 
@@ -239,12 +424,221 @@ describe('popup controls', () => {
     assert.equal(document.getElementById('startButton').disabled, true);
     assert.equal(document.getElementById('stopButton').disabled, false);
     assert.ok(
-      document.getElementById('status').textContent.includes('Error stopping task: No active task')
+      document.getElementById('status').textContent.includes('Error stopping task: Background busy')
     );
     assert.ok(
       document
         .getElementById('debugLog')
-        .textContent.includes('Error stopping task: No active task')
+        .textContent.includes('Error stopping task: Background busy')
     );
+  });
+
+  test('handles chrome.runtime.lastError in status, start, stop, and get-last-markdown', async () => {
+    chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
+      if (message?.action === 'status') {
+        chromeApi.runtime.lastError = { message: 'SW sleeping' };
+        callback(undefined);
+        chromeApi.runtime.lastError = null;
+        return undefined;
+      }
+      if (message?.action === 'start') {
+        chromeApi.runtime.lastError = { message: 'Start channel closed' };
+        callback(undefined);
+        chromeApi.runtime.lastError = null;
+        return undefined;
+      }
+      if (message?.action === 'stop') {
+        chromeApi.runtime.lastError = { message: 'Stop channel closed' };
+        callback(undefined);
+        chromeApi.runtime.lastError = null;
+        return undefined;
+      }
+      if (message?.action === 'get-last-markdown') {
+        chromeApi.runtime.lastError = { message: 'Copy channel closed' };
+        callback(undefined);
+        chromeApi.runtime.lastError = null;
+        return undefined;
+      }
+      callback({ success: true });
+      return undefined;
+    });
+
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+
+    assert.ok(document.getElementById('debugLog').textContent.includes('SW sleeping'));
+    assert.equal(document.getElementById('startButton').disabled, false);
+
+    document.getElementById('startButton').click();
+    await flushPopupClick();
+    assert.equal(document.getElementById('startButton').disabled, false);
+    assert.ok(document.getElementById('status').textContent.includes('Start channel closed'));
+
+    document.getElementById('stopButton').disabled = false;
+    document.getElementById('stopButton').click();
+    await flushPopupClick();
+    assert.ok(document.getElementById('status').textContent.includes('Stop channel closed'));
+
+    document.getElementById('copyButton').disabled = false;
+    document.getElementById('copyButton').click();
+    await flushPopupClick();
+    assert.ok(document.getElementById('status').textContent.includes('Copy channel closed'));
+  });
+
+  test('logs disconnect, re-queries status, and recovers Start on port.onDisconnect', async () => {
+    let statusCalls = 0;
+    chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
+      if (message?.action === 'status') {
+        statusCalls += 1;
+        callback(
+          statusCalls === 1
+            ? { success: true, running: true, status: 'Scraping', processed: 1, total: 5 }
+            : { success: true, running: false, status: 'Ready', processed: 0, total: 0 }
+        );
+        return undefined;
+      }
+      callback({ success: true });
+      return undefined;
+    });
+
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+    assert.equal(document.getElementById('startButton').disabled, true);
+
+    const port = chromeApi.runtime.connect.mock.calls.at(-1).result;
+    const onDisconnect = port.onDisconnect.addListener.mock.calls[0].arguments[0];
+    onDisconnect();
+    await flushPopupClick();
+
+    assert.equal(statusCalls, 2);
+    assert.equal(document.getElementById('startButton').disabled, false);
+    assert.equal(document.getElementById('stopButton').disabled, true);
+    assert.equal(document.getElementById('status').textContent, 'Ready');
+    assert.ok(document.getElementById('debugLog').textContent.includes('Background connection'));
+  });
+
+  test('copies Markdown to clipboard and handles clipboard failures cleanly', async () => {
+    chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
+      if (message?.action === 'status') {
+        callback({
+          success: true,
+          running: false,
+          status: 'Scraping complete page.md',
+          processed: 1,
+          total: 1,
+          failed: 0,
+          hasMarkdown: true,
+        });
+        return undefined;
+      }
+      if (message?.action === 'get-last-markdown') {
+        callback({ success: true, markdown: '# Example\n\nBody text.' });
+        return undefined;
+      }
+      callback({ success: true });
+      return undefined;
+    });
+
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+    let copiedText = null;
+    dom.window.navigator.clipboard = {
+      writeText: async (text) => {
+        copiedText = text;
+      },
+    };
+
+    document.getElementById('copyButton').click();
+    await flushPopupClick();
+
+    assert.equal(copiedText, '# Example\n\nBody text.');
+    assert.equal(document.getElementById('status').textContent, 'Copied to clipboard');
+    assert.ok(document.getElementById('status').classList.contains('status-success'));
+
+    // Clipboard failure should be handled cleanly without unhandled rejection.
+    dom.window.navigator.clipboard = {
+      writeText: () => Promise.reject(new Error('Clipboard denied')),
+    };
+    document.getElementById('copyButton').click();
+    await flushPopupClick();
+
+    assert.ok(document.getElementById('status').textContent.includes('Clipboard denied'));
+    assert.ok(document.getElementById('status').classList.contains('status-error'));
+  });
+
+  test('disables copyButton when get-last-markdown reports output unavailable', async () => {
+    chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
+      if (message?.action === 'status') {
+        callback({
+          success: true,
+          running: false,
+          status: 'Scraping complete page.md',
+          processed: 1,
+          total: 1,
+          hasMarkdown: true,
+        });
+        return undefined;
+      }
+      if (message?.action === 'get-last-markdown') {
+        callback({ success: false, error: 'No copyable output available' });
+        return undefined;
+      }
+      callback({ success: true });
+      return undefined;
+    });
+
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+    assert.equal(document.getElementById('copyButton').disabled, false);
+
+    document.getElementById('copyButton').click();
+    await flushPopupClick();
+
+    assert.equal(document.getElementById('copyButton').disabled, true);
+    assert.equal(document.getElementById('status').textContent, 'No copyable output available');
+  });
+
+  test('caps #debugLog at 200 lines', async () => {
+    sendMessageResponse(chromeApi, { success: true });
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+
+    const port = chromeApi.runtime.connect.mock.calls.at(-1).result;
+    const onMessage = port.onMessage.addListener.mock.calls[0].arguments[0];
+    for (let i = 1; i <= 250; i += 1) {
+      onMessage({ debug: `Line ${i}` });
+    }
+
+    const lines = document.getElementById('debugLog').textContent.trimEnd().split('\n');
+    assert.equal(lines.length, 200);
+    assert.equal(lines[0], 'Line 51');
+    assert.equal(lines[199], 'Line 250');
+  });
+
+  test('works cleanly with a minimal DOM fixture missing optional elements', async () => {
+    sendMessageResponse(chromeApi, { success: true });
+    const dom = await loadPopup(chromeApi, MINIMAL_POPUP_HTML);
+    const { document } = dom.window;
+
+    document.getElementById('startButton').click();
+    await flushPopupClick();
+
+    const startCall = chromeApi.runtime.sendMessage.mock.calls.find(
+      (call) => call.arguments[0]?.action === 'start'
+    );
+    assert.equal(startCall.arguments[0].settings.maxDepth, 0);
+    assert.equal(document.getElementById('startButton').disabled, true);
+
+    const port = chromeApi.runtime.connect.mock.calls.at(-1).result;
+    const onMessage = port.onMessage.addListener.mock.calls[0].arguments[0];
+    onMessage({
+      done: true,
+      status: 'Scraping complete test.md',
+      processed: 1,
+      total: 1,
+      failed: 0,
+      hasMarkdown: true,
+    });
+    assert.equal(document.getElementById('startButton').disabled, false);
   });
 });
