@@ -35,26 +35,36 @@ describe('TaskManager', () => {
     assert.equal(inactivePort.postMessage.mock.callCount(), 1);
   });
 
-  test('unsubscribes a port from every task', () => {
+  test('unsubscribes a port from every task and prunes empty sets', () => {
     const manager = new TaskManager();
     const port = { postMessage: mock.fn() };
+    const otherPort = { postMessage: mock.fn() };
 
     manager.subscribe(1, port);
     manager.subscribe(2, port);
+    manager.subscribe(2, otherPort);
     manager.unsubscribe(port);
+
+    assert.equal(manager.subscribers.has(1), false);
+    assert.equal(manager.subscribers.has(2), true);
+
     manager.sendStatus(1, { status: 'One' });
     manager.sendStatus(2, { status: 'Two' });
 
     assert.equal(port.postMessage.mock.callCount(), 0);
+    assert.equal(otherPort.postMessage.mock.callCount(), 1);
   });
 
-  test('cleanup removes the task', () => {
+  test('removeTask clears the task and its subscribers', () => {
     const manager = new TaskManager();
+    const port = { postMessage: mock.fn() };
     manager.createTask(1, 'https://example.com', {});
+    manager.subscribe(1, port);
 
-    manager.cleanupTask(1);
+    manager.removeTask(1);
 
     assert.equal(manager.getTask(1), null);
+    assert.equal(manager.subscribers.has(1), false);
   });
 
   test('rejects unsupported starting URLs', () => {

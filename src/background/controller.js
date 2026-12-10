@@ -8,11 +8,14 @@ import { ensureOffscreenDocument, holdOffscreenDocument } from './offscreenDoc.j
 // at most 6 bytes, so 4 Mi characters per message stays below that.
 const DOWNLOAD_CHUNK_CHARS = 4 * 1024 * 1024;
 
-let downloadChain = Promise.resolve();
+function isTrustedSender(sender, runtimeId) {
+  return typeof runtimeId === 'string' && sender?.id === runtimeId && !sender.tab;
+}
 
 export function installBackground(chromeApi, services = {}) {
   const taskManager = services.taskManager ?? new TaskManager();
-  const scraper = services.scraper ?? new PageScraper(taskManager);
+  const scraper = services.scraper ?? new PageScraper(taskManager, chromeApi);
+  let downloadChain = Promise.resolve();
 
   function processTask(task) {
     return holdOffscreenDocument(chromeApi, async () => {
@@ -64,7 +67,7 @@ export function installBackground(chromeApi, services = {}) {
     try {
       await saveResults(task);
     } finally {
-      taskManager.cleanupTask(task.taskId);
+      taskManager.removeTask(task.taskId);
     }
   }
 
@@ -104,6 +107,7 @@ export function installBackground(chromeApi, services = {}) {
   async function performDownload(task, content) {
     let filename = generateFilename(task.startingDomain);
     const id = crypto.randomUUID();
+    let downloadUrl = null;
     try {
       await ensureOffscreenDocument(chromeApi);
       for (const chunk of splitText(content, DOWNLOAD_CHUNK_CHARS)) {
@@ -124,28 +128,34 @@ export function installBackground(chromeApi, services = {}) {
       if (!response?.url || !String(response.url).startsWith('blob:')) {
         throw new Error(response?.error || 'Download URL was not created');
       }
+      downloadUrl = response.url;
 
       try {
-        await chromeApi.downloads.download({ url: response.url, filename, saveAs: false });
+        await chromeApi.downloads.download({ url: downloadUrl, filename, saveAs: false });
       } catch (error) {
         if (!/filename/i.test(error?.message || '')) {
           throw error;
         }
         filename = 'scraped-pages.md';
-        await chromeApi.downloads.download({ url: response.url, filename, saveAs: false });
+        await chromeApi.downloads.download({ url: downloadUrl, filename, saveAs: false });
       }
-      await chromeApi.runtime
-        .sendMessage({ action: 'revoke-download-url', url: response.url })
-        .catch(() => undefined);
       taskManager.sendStatus(task.taskId, {
         debug: `Download started: ${filename}`,
       });
       return { ok: true, filename };
     } catch (error) {
-      await chromeApi.runtime
-        .sendMessage({ action: 'discard-download', id })
-        .catch(() => undefined);
+      if (!downloadUrl) {
+        await chromeApi.runtime
+          .sendMessage({ action: 'discard-download', id })
+          .catch(() => undefined);
+      }
       return { ok: false, error: error?.message || 'Download failed' };
+    } finally {
+      if (downloadUrl) {
+        await chromeApi.runtime
+          .sendMessage({ action: 'revoke-download-url', url: downloadUrl })
+          .catch(() => undefined);
+      }
     }
   }
 
@@ -159,7 +169,7 @@ export function installBackground(chromeApi, services = {}) {
   }
 
   chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (sender?.id !== chromeApi.runtime.id) {
+    if (!isTrustedSender(sender, chromeApi.runtime.id)) {
       sendResponse({ success: false, error: 'Rejected sender' });
       return false;
     }
@@ -190,7 +200,7 @@ export function installBackground(chromeApi, services = {}) {
         sendResponse({ success: false, error: error.message });
       }
 
-      return true;
+      return false;
     }
 
     if (message.action === 'stop') {
@@ -242,7 +252,7 @@ export function installBackground(chromeApi, services = {}) {
   });
 
   chromeApi.runtime.onConnect.addListener((port) => {
-    if (port.sender?.id !== chromeApi.runtime.id || port.name !== 'popup') {
+    if (!isTrustedSender(port.sender, chromeApi.runtime.id) || port.name !== 'popup') {
       return;
     }
 

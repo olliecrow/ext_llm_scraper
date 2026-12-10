@@ -6,7 +6,7 @@
   "scripts": {
     "test": "node --test --test-concurrency=2 tests/*.test.js",
     "test:watch": "node --test --watch --test-concurrency=2 tests/*.test.js",
-    "test:coverage": "node --test --test-concurrency=2 --experimental-test-coverage --test-coverage-include=src/background/**/*.js --test-coverage-include=src/shared/**/*.js --test-coverage-include=src/popup/popup.js --test-coverage-exclude=src/lib/** --test-coverage-lines=80 --test-coverage-functions=80 --test-coverage-branches=70 tests/*.test.js",
+    "test:coverage": "node --test --test-concurrency=2 --experimental-test-coverage --test-coverage-include=src/background/**/*.js --test-coverage-include=src/shared/**/*.js --test-coverage-include=src/popup/popup.js --test-coverage-include=src/offscreen/offscreen.js --test-coverage-exclude=src/lib/** --test-coverage-lines=80 --test-coverage-functions=80 --test-coverage-branches=70 tests/*.test.js",
     "lint": "eslint \"src/**/*.js\" \"tests/**/*.js\" \"scripts/**/*.js\"",
     "lint:fix": "eslint \"src/**/*.js\" \"tests/**/*.js\" \"scripts/**/*.js\" --fix",
     "format": "prettier --write \"src/**/*.js\" \"tests/**/*.js\" \"scripts/**/*.js\"",

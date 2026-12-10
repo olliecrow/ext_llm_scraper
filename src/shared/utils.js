@@ -72,6 +72,8 @@ export function normalizeUrl(url, options = {}) {
 
   try {
     const urlObj = new URL(url);
+    urlObj.username = '';
+    urlObj.password = '';
     const originalHash = urlObj.hash;
     const kept = [];
 
@@ -122,13 +124,7 @@ function explicitPort(urlObj) {
   if (urlObj.port) {
     return urlObj.port;
   }
-  if (urlObj.protocol === 'https:') {
-    return '443';
-  }
-  if (urlObj.protocol === 'http:') {
-    return '80';
-  }
-  return '';
+  return urlObj.protocol === 'https:' ? '443' : '80';
 }
 
 /**
@@ -147,6 +143,13 @@ export function isSameSite(leftUrl, rightUrl) {
     left = new URL(leftUrl);
     right = new URL(rightUrl);
   } catch {
+    return false;
+  }
+
+  if (
+    !['http:', 'https:'].includes(left.protocol) ||
+    !['http:', 'https:'].includes(right.protocol)
+  ) {
     return false;
   }
 
@@ -252,6 +255,31 @@ export function splitText(text, size) {
 }
 
 /**
+ * Returns the Chrome host-permission origins needed for a site and its www pair.
+ * @param {string} url
+ * @returns {string[]}
+ */
+export function siteOrigins(url) {
+  const { hostname } = new URL(url);
+  // Chrome rejects a www pattern on an IP address or single-label host.
+  if (
+    /^\d+\.\d+\.\d+\.\d+$/.test(hostname) ||
+    hostname.startsWith('[') ||
+    !hostname.includes('.')
+  ) {
+    return [`http://${hostname}/*`, `https://${hostname}/*`];
+  }
+  const bare = hostname.startsWith('www.') ? hostname.slice(4) : hostname;
+  const hosts =
+    bare.length === 0
+      ? [hostname]
+      : hostname === bare
+        ? [hostname, `www.${hostname}`]
+        : [hostname, bare];
+  return hosts.flatMap((host) => [`http://${host}/*`, `https://${host}/*`]);
+}
+
+/**
  * Generates a filename for the scraped content
  * @param {string} domain - The domain of the scraped site
  * @returns {string} - The generated filename
@@ -260,6 +288,9 @@ export function generateFilename(domain) {
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
   const safeDomain = String(domain || '')
     .replace(/[^A-Za-z0-9.-]/g, '_')
-    .slice(0, 180);
+    .replace(/\.{2,}/g, '.')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .slice(0, 180)
+    .replace(/[.-]+$/g, '');
   return `${safeDomain || 'scraped-pages'}_${timestamp}.md`;
 }

@@ -280,7 +280,7 @@ describe('background controller', () => {
     });
   });
 
-  test('does not start a task for a foreign sender', () => {
+  test('does not start a task for a foreign or tab sender', () => {
     const taskManager = new TaskManager();
     installBackground(chrome, {
       taskManager,
@@ -296,22 +296,72 @@ describe('background controller', () => {
     assert.deepEqual(response, { success: false, error: 'Rejected sender' });
     assert.equal(taskManager.getTask(1), null);
 
+    const tabResponse = dispatch(
+      listener,
+      { action: 'start', tabId: 1, startingUrl: 'https://example.com/a' },
+      { id: chrome.runtime.id, tab: { id: 99 } }
+    );
+    assert.deepEqual(tabResponse, { success: false, error: 'Rejected sender' });
+    assert.equal(taskManager.getTask(1), null);
+
+    const noIdChrome = createChromeMock();
+    noIdChrome.runtime.id = undefined;
+    installBackground(noIdChrome, {
+      taskManager: new TaskManager(),
+      scraper: { scrape: async () => false },
+    });
+    const noIdListener = lastCallArg(noIdChrome.runtime.onMessage.addListener);
+    assert.deepEqual(
+      dispatch(
+        noIdListener,
+        { action: 'start', tabId: 1, startingUrl: 'https://example.com/a' },
+        {}
+      ),
+      { success: false, error: 'Rejected sender' }
+    );
+
     const connect = lastCallArg(chrome.runtime.onConnect.addListener);
     let listened = false;
-    connect({
-      name: 'popup',
-      sender: { id: 'other-extension' },
-      onMessage: {
-        addListener: () => {
-          listened = true;
+    for (const sender of [{ id: 'other-extension' }, { id: chrome.runtime.id, tab: { id: 99 } }]) {
+      connect({
+        name: 'popup',
+        sender,
+        onMessage: {
+          addListener: () => {
+            listened = true;
+          },
         },
-      },
-      onDisconnect: { addListener: () => undefined },
-    });
+        onDisconnect: { addListener: () => undefined },
+      });
+    }
     assert.equal(listened, false);
   });
 
-  test('reports a failed download and still closes the offscreen document', async () => {
+  test('returns false synchronously when handling start', () => {
+    const taskManager = new TaskManager();
+    installBackground(chrome, {
+      taskManager,
+      scraper: { scrape: async () => false },
+    });
+    const listener = lastCallArg(chrome.runtime.onMessage.addListener);
+    let response;
+    const keepOpen = listener(
+      {
+        action: 'start',
+        tabId: 15,
+        startingUrl: 'https://example.com/sync',
+        settings: { maxPages: 1, concurrency: 1 },
+      },
+      { id: chrome.runtime.id },
+      (value) => {
+        response = value;
+      }
+    );
+    assert.equal(keepOpen, false);
+    assert.deepEqual(response, { success: true });
+  });
+
+  test('reports a failed download, revokes the blob URL, and closes the offscreen document', async () => {
     chrome.downloads.download.mock.mockImplementationOnce(
       () => Promise.reject(new Error('disk full')),
       0
@@ -346,6 +396,13 @@ describe('background controller', () => {
         debug: 'disk full',
       }),
       true
+    );
+    const revoked = messages.filter((message) => message.action === 'revoke-download-url');
+    assert.equal(revoked.length, 1);
+    assert.equal(revoked[0].url.startsWith('blob:'), true);
+    assert.equal(
+      messages.some((message) => message.action === 'discard-download'),
+      false
     );
     assert.ok(chrome.offscreen.closeDocument.mock.callCount() >= 1);
   });

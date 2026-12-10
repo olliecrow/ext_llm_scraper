@@ -1,10 +1,10 @@
-import { extractPageContent } from '../background/scraper.js';
+import { extractPageContent } from '../shared/extractor.js';
 
 // Download text arrives in pieces, because one message is capped at 64 MiB.
 const pendingDownloads = new Map();
 
 export function handleOffscreenMessage(message, sender, runtimeId, urlApi = URL) {
-  if (!sender || sender.id !== runtimeId) {
+  if (typeof runtimeId !== 'string' || sender?.id !== runtimeId || sender.tab) {
     return { error: 'Rejected sender' };
   }
 
@@ -40,25 +40,35 @@ export function handleOffscreenMessage(message, sender, runtimeId, urlApi = URL)
   }
 
   if (message.action === 'parse-html' && typeof message.html === 'string') {
-    const doc = new DOMParser().parseFromString(message.html, 'text/html');
-    const pageUrl = typeof message.url === 'string' ? message.url : '';
-    const parsed = extractPageContent(doc, pageUrl);
-    return {
-      title: parsed.title,
-      content: parsed.content,
-      links: parsed.links,
-    };
+    try {
+      const doc = new DOMParser().parseFromString(message.html, 'text/html');
+      const pageUrl = typeof message.url === 'string' ? message.url : '';
+      const parsed = extractPageContent(doc, pageUrl);
+      return {
+        title: parsed.title,
+        content: parsed.content,
+        links: parsed.links,
+      };
+    } catch (error) {
+      return { error: error.message };
+    }
   }
 
   return null;
 }
 
-if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
-  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    const result = handleOffscreenMessage(message, sender, chrome.runtime.id);
+export function installOffscreen(chromeApi, urlApi = URL) {
+  const listener = (message, sender, sendResponse) => {
+    const result = handleOffscreenMessage(message, sender, chromeApi.runtime.id, urlApi);
     if (result) {
       sendResponse(result);
     }
     return false;
-  });
+  };
+  chromeApi.runtime.onMessage.addListener(listener);
+  return listener;
+}
+
+if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
+  installOffscreen(chrome);
 }

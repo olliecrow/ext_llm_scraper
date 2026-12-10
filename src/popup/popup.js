@@ -1,3 +1,5 @@
+import { isValidUrl, siteOrigins } from '../shared/utils.js';
+
 export function initPopup(doc, chromeApi) {
   let activeTab = null;
   let port = null;
@@ -10,25 +12,6 @@ export function initPopup(doc, chromeApi) {
     const dbg = doc.getElementById('debugLog');
     dbg.textContent += `${text}\n`;
     dbg.scrollTop = dbg.scrollHeight;
-  }
-
-  function isHttpUrl(url) {
-    try {
-      return ['http:', 'https:'].includes(new URL(url).protocol);
-    } catch {
-      return false;
-    }
-  }
-
-  function siteOrigins(url) {
-    const { hostname } = new URL(url);
-    // Chrome rejects a www pattern on an IP address, and the whole request fails.
-    if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname) || hostname.startsWith('[')) {
-      return [`http://${hostname}/*`, `https://${hostname}/*`];
-    }
-    const bare = hostname.startsWith('www.') ? hostname.slice(4) : hostname;
-    const hosts = hostname === bare ? [hostname, `www.${hostname}`] : [hostname, bare];
-    return hosts.flatMap((host) => [`http://${host}/*`, `https://${host}/*`]);
   }
 
   function readSettings() {
@@ -55,7 +38,7 @@ export function initPopup(doc, chromeApi) {
 
   function applyPage(tab) {
     activeTab = tab ?? null;
-    if (!activeTab || !isHttpUrl(activeTab.url)) {
+    if (!activeTab || !isValidUrl(activeTab.url)) {
       setStatus('Open a normal web page first');
       doc.getElementById('startButton').disabled = true;
       return;
@@ -95,7 +78,7 @@ export function initPopup(doc, chromeApi) {
   }
 
   doc.getElementById('startButton').addEventListener('click', () => {
-    if (!activeTab || !isHttpUrl(activeTab.url)) {
+    if (!activeTab || !isValidUrl(activeTab.url)) {
       setStatus('Open a normal web page first');
       addDebugLog('Error: No active tab found');
       return;

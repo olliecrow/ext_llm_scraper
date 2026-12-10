@@ -14,6 +14,7 @@ describe('extension build', () => {
 
     assert.equal(fs.existsSync(path.join(rootDir, 'dist/src/offscreen/offscreen.html')), true);
     assert.equal(fs.existsSync(path.join(rootDir, 'dist/src/offscreen/offscreen.js')), true);
+    assert.equal(fs.existsSync(path.join(rootDir, 'dist/src/shared/extractor.js')), true);
     assert.equal(fs.existsSync(path.join(rootDir, 'dist/manifest.json')), true);
   });
 });

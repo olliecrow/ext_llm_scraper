@@ -25,10 +25,6 @@ export class TaskManager {
     this.subscribers.delete(taskId);
   }
 
-  cleanupTask(taskId) {
-    this.removeTask(taskId);
-  }
-
   subscribe(taskId, port) {
     if (!this.subscribers.has(taskId)) {
       this.subscribers.set(taskId, new Set());
@@ -37,8 +33,11 @@ export class TaskManager {
   }
 
   unsubscribe(port) {
-    for (const ports of this.subscribers.values()) {
+    for (const [taskId, ports] of this.subscribers.entries()) {
       ports.delete(port);
+      if (ports.size === 0) {
+        this.subscribers.delete(taskId);
+      }
     }
   }
 

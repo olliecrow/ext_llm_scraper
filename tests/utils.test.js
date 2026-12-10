@@ -8,6 +8,7 @@ import {
   generateFilename,
   sameSiteHost,
   isSameSite,
+  siteOrigins,
   splitText,
   delay,
 } from '../src/shared/utils.js';
@@ -69,6 +70,14 @@ describe('URL Normalization', () => {
     assert.equal(normalizeUrl('https://example.com/'), 'https://example.com/');
     assert.equal(normalizeUrl('https://example.com'), 'https://example.com/');
   });
+
+  test('strips embedded URL credentials', () => {
+    assert.equal(
+      normalizeUrl('https://user:secret@example.com/page?id=1'),
+      'https://example.com/page?id=1'
+    );
+    assert.equal(normalizeUrl('https://user@example.com/page'), 'https://example.com/page');
+  });
 });
 
 describe('same site', () => {
@@ -91,6 +100,47 @@ describe('same site', () => {
     );
     assert.equal(isSameSite('https://example.com/a', 'https://other.example.com/'), false);
     assert.equal(isSameSite('not a url', 'https://example.com/'), false);
+  });
+
+  test('rejects non-http protocols', () => {
+    assert.equal(isSameSite('ftp://example.com/a', 'ftp://example.com/b'), false);
+    assert.equal(isSameSite('https://example.com/a', 'ftp://example.com/b'), false);
+    assert.equal(isSameSite('ws://example.com:80/a', 'http://example.com/a'), false);
+    assert.equal(isSameSite('javascript:alert(1)', 'https://example.com/'), false);
+  });
+});
+
+describe('siteOrigins', () => {
+  test('returns the www pair for regular domains', () => {
+    assert.deepEqual(siteOrigins('https://example.com/a'), [
+      'http://example.com/*',
+      'https://example.com/*',
+      'http://www.example.com/*',
+      'https://www.example.com/*',
+    ]);
+    assert.deepEqual(siteOrigins('https://www.example.com/a'), [
+      'http://www.example.com/*',
+      'https://www.example.com/*',
+      'http://example.com/*',
+      'https://example.com/*',
+    ]);
+  });
+
+  test('skips www for IPv4, IPv6, and single-label hostnames', () => {
+    assert.deepEqual(siteOrigins('http://127.0.0.1:8080/a'), [
+      'http://127.0.0.1/*',
+      'https://127.0.0.1/*',
+    ]);
+    assert.deepEqual(siteOrigins('http://[::1]:8080/a'), ['http://[::1]/*', 'https://[::1]/*']);
+    assert.deepEqual(siteOrigins('http://localhost:3000/a'), [
+      'http://localhost/*',
+      'https://localhost/*',
+    ]);
+    assert.deepEqual(siteOrigins('http://intranet/'), ['http://intranet/*', 'https://intranet/*']);
+  });
+
+  test('guards against an empty bare host such as www.', () => {
+    assert.deepEqual(siteOrigins('https://www./'), ['http://www./*', 'https://www./*']);
   });
 });
 
@@ -200,6 +250,14 @@ describe('Filename Generation', () => {
     const filename = generateFilename(domain);
 
     assert.match(filename, /^blog\.example\.com_\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.md$/);
+  });
+
+  test('trims leading and trailing dots or dashes and collapses repeated dots', () => {
+    assert.match(generateFilename('..example..com..'), /^example\.com_/);
+    assert.match(generateFilename('--foo...bar--'), /^foo\.bar_/);
+    assert.match(generateFilename('...---...'), /^scraped-pages_/);
+    const longDomain = `${'a'.repeat(179)}.b`;
+    assert.match(generateFilename(longDomain), new RegExp(`^${'a'.repeat(179)}_`));
   });
 });
 

@@ -1,87 +1,16 @@
 import { CONFIG } from '../shared/config.js';
 import { delay, isValidUrl, hasExcludedExtension, isSameSite } from '../shared/utils.js';
+import { extractPageContent } from '../shared/extractor.js';
 import { ensureOffscreenDocument } from './offscreenDoc.js';
 
 const STATIC_TEXT_LIMIT = 2_000_000;
 const STATIC_TEXT_MINIMUM = 100;
 const PAGE_CONTENT_TYPE = /^\s*(text\/html|application\/xhtml\+xml|text\/plain)\s*(;|$)/i;
 
-export function extractPageContent(
-  rootDocument = document,
-  pageUrl = rootDocument.location?.href || ''
-) {
-  function absoluteHttpUrl(href, baseUrl) {
-    if (!href) {
-      return '';
-    }
-    try {
-      const absolute = new URL(href, baseUrl || undefined);
-      return ['http:', 'https:'].includes(absolute.protocol) ? absolute.href : '';
-    } catch {
-      return '';
-    }
-  }
-
-  const response = {
-    url: pageUrl,
-    title: rootDocument.title || pageUrl,
-    content: '',
-    links: [],
-  };
-
-  try {
-    const Reader = typeof window === 'undefined' ? undefined : window.Readability;
-    if (Reader) {
-      const parsed = new Reader(rootDocument.cloneNode(true)).parse();
-      if (parsed?.textContent) {
-        response.content = parsed.textContent.trim();
-        response.title = parsed.title || response.title;
-      }
-    }
-  } catch (error) {
-    console.warn('Readability extraction failed:', error.message);
-  }
-
-  if (!response.content || response.content.length < 100) {
-    const candidates = ['article', 'main', '[role="main"]', '.content', '.post'];
-    for (const selector of candidates) {
-      const element = rootDocument.querySelector(selector);
-      const text = element?.innerText?.trim() || element?.textContent?.trim() || '';
-      if (text.length > 200) {
-        response.content = text;
-        break;
-      }
-    }
-  }
-
-  if (!response.content) {
-    response.content =
-      rootDocument.body?.innerText?.trim() || rootDocument.body?.textContent?.trim() || '';
-  }
-
-  // Resolve links like the browser does: against the first <base href>,
-  // which resolves against the page URL. A parsed copy has no page URL of
-  // its own, so anchor.href would be wrong there.
-  let baseUrl = pageUrl;
-  const baseHref = rootDocument.querySelector('base[href]')?.getAttribute('href');
-  if (baseHref) {
-    try {
-      baseUrl = new URL(baseHref, pageUrl || undefined).href;
-    } catch {
-      // An invalid base leaves the page URL in place.
-    }
-  }
-
-  response.links = Array.from(rootDocument.querySelectorAll('a[href]'))
-    .map((anchor) => absoluteHttpUrl(anchor.getAttribute('href'), baseUrl))
-    .filter(Boolean);
-
-  return response;
-}
-
 export class PageScraper {
-  constructor(taskManager) {
+  constructor(taskManager, chromeApi = globalThis.chrome) {
     this.taskManager = taskManager;
+    this.chrome = chromeApi;
     this.nextStart = 0;
   }
 
@@ -139,7 +68,7 @@ export class PageScraper {
         if (task.abort) {
           return false;
         }
-        tab = await chrome.tabs.create({ url, active: false });
+        tab = await this.chrome.tabs.create({ url, active: false });
         if (!tab || typeof tab.id !== 'number') {
           throw new Error('Failed to create background tab');
         }
@@ -151,7 +80,7 @@ export class PageScraper {
 
         // A redirect can land on another site. Chrome hides tab.url for a
         // site without access, so a missing URL also counts as off the site.
-        const loaded = await chrome.tabs.get(tab.id);
+        const loaded = await this.chrome.tabs.get(tab.id);
         if (this.leftSite(task, url, loaded?.url)) {
           return false;
         }
@@ -203,7 +132,7 @@ export class PageScraper {
       task.attempts += 1;
 
       if (tab?.id !== undefined) {
-        await chrome.tabs.remove(tab.id).catch(() => undefined);
+        await this.chrome.tabs.remove(tab.id).catch(() => undefined);
       }
     }
   }
@@ -282,7 +211,7 @@ export class PageScraper {
 
       const cleanup = () => {
         clearTimeout(timer);
-        chrome.tabs.onUpdated.removeListener(handleUpdate);
+        this.chrome.tabs.onUpdated.removeListener(handleUpdate);
         signal?.removeEventListener('abort', handleAbort);
       };
 
@@ -291,10 +220,10 @@ export class PageScraper {
         return;
       }
       signal?.addEventListener('abort', handleAbort, { once: true });
-      chrome.tabs.onUpdated.addListener(handleUpdate);
+      this.chrome.tabs.onUpdated.addListener(handleUpdate);
 
-      chrome.tabs.get(tabId, (tab) => {
-        if (!completed && chrome.runtime.lastError) {
+      this.chrome.tabs.get(tabId, (tab) => {
+        if (!completed && this.chrome.runtime.lastError) {
           return;
         }
         if (!completed && tab?.status === 'complete') {
@@ -361,8 +290,8 @@ export class PageScraper {
 
     let parsed;
     try {
-      await ensureOffscreenDocument(chrome);
-      parsed = await chrome.runtime.sendMessage({
+      await ensureOffscreenDocument(this.chrome);
+      parsed = await this.chrome.runtime.sendMessage({
         action: 'parse-html',
         html,
         url: response.url,
@@ -384,7 +313,7 @@ export class PageScraper {
 
   async injectReadability(task, tabId) {
     try {
-      await chrome.scripting.executeScript({
+      await this.chrome.scripting.executeScript({
         target: { tabId },
         files: ['src/lib/readability.js'],
       });
@@ -396,7 +325,7 @@ export class PageScraper {
   }
 
   async extractContent(tabId) {
-    const [result] = await chrome.scripting.executeScript({
+    const [result] = await this.chrome.scripting.executeScript({
       target: { tabId },
       func: extractPageContent,
     });

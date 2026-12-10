@@ -1,7 +1,8 @@
 import { describe, test, beforeEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
-import { PageScraper, extractPageContent } from '../src/background/scraper.js';
+import { PageScraper } from '../src/background/scraper.js';
+import { extractPageContent } from '../src/shared/extractor.js';
 import { TaskManager } from '../src/background/taskManager.js';
 import { TaskState } from '../src/background/taskState.js';
 import { createChromeMock } from './chrome-mock.js';
