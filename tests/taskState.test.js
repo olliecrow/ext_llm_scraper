@@ -179,4 +179,56 @@ describe('TaskState', () => {
     assert.equal(task.getNextUrl(), 'https://example.com/next');
     assert.equal(task.getNextUrl(), null);
   });
+
+  test('clamps maxDepth and enforces crawl depth limits', () => {
+    const unlimited = new TaskState(1, START_URL, {});
+    assert.equal(unlimited.settings.maxDepth, 0);
+    assert.equal(unlimited.getDepth(START_URL), 0);
+    assert.equal(unlimited.addToQueue('https://example.com/deep', 15), true);
+    assert.equal(unlimited.getDepth('https://example.com/deep'), 15);
+
+    const clampedHigh = new TaskState(2, START_URL, { maxDepth: 99 });
+    assert.equal(clampedHigh.settings.maxDepth, 20);
+
+    const clampedLow = new TaskState(3, START_URL, { maxDepth: -5 });
+    assert.equal(clampedLow.settings.maxDepth, 0);
+
+    const limited = new TaskState(4, START_URL, { maxDepth: 2 });
+    assert.equal(limited.addToQueue('https://example.com/d1', 1), true);
+    assert.equal(limited.addToQueue('https://example.com/d2', 2), true);
+    assert.equal(limited.addToQueue('https://example.com/d3', 3), false);
+    assert.equal(limited.getDepth('https://example.com/d2'), 2);
+  });
+
+  test('tracks capped failures, skips, ring-buffered logs, and estimatedTotal', () => {
+    const single = new TaskState(1, START_URL, { maxPages: 10, crawlMode: false });
+    assert.equal(single.estimatedTotal(), 1);
+
+    const crawl = new TaskState(2, START_URL, { maxPages: 2, crawlMode: true });
+    assert.equal(crawl.recordFailure('https://example.com/f1', 'HTTP 404'), true);
+    assert.equal(crawl.recordFailure('https://example.com/f1', 'duplicate'), false);
+    assert.equal(crawl.recordFailure('https://example.com/f2', 'HTTP 500'), true);
+    assert.equal(crawl.recordFailure('https://example.com/f3', 'timeout'), true);
+    assert.equal(crawl.recordFailure('https://example.com/f4', 'boom'), true);
+    assert.equal(crawl.recordFailure('https://example.com/f5', 'over cap'), false);
+    assert.equal(crawl.failures.size, 4);
+
+    crawl.recordSkip();
+    crawl.recordSkip();
+    assert.equal(crawl.skippedCount, 2);
+
+    crawl.addLog('');
+    crawl.addLog(null);
+    for (let i = 1; i <= 60; i += 1) {
+      crawl.addLog(`log-${i}`);
+    }
+    assert.equal(crawl.logs.length, 50);
+    assert.equal(crawl.logs[0], 'log-11');
+    assert.equal(crawl.logs[49], 'log-60');
+
+    crawl.addContent('https://example.com/saved', { title: 'Saved', textContent: 'x' });
+    crawl.inProgress = 1;
+    assert.equal(crawl.estimatedTotal(1), 2);
+    assert.equal(crawl.estimatedTotal(0), 2);
+  });
 });

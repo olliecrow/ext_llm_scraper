@@ -75,4 +75,31 @@ describe('TaskManager', () => {
       /Starting URL must use HTTP or HTTPS/
     );
   });
+
+  test('records logs and lastStatus even without subscribers and bounds summary cache to 20 tabs', () => {
+    const manager = new TaskManager();
+    const task = manager.createTask(1, 'https://example.com', {});
+    manager.sendStatus(1, { status: 'Working hard', debug: 'Fetched root' });
+
+    assert.equal(task.lastStatus, 'Working hard');
+    assert.deepEqual(task.logs, ['Fetched root']);
+
+    for (let tabId = 1; tabId <= 25; tabId += 1) {
+      manager.recordSummary(
+        tabId,
+        { status: `Done ${tabId}`, processed: 1, total: 1, failed: 0, skipped: 0, logs: [] },
+        `# Output ${tabId}`
+      );
+    }
+
+    assert.equal(manager.lastSummaries.size, 20);
+    assert.equal(manager.getSummary(1), null);
+    assert.equal(manager.getLastMarkdown(1), null);
+    assert.equal(manager.getSummary(25).status, 'Done 25');
+    assert.equal(manager.getLastMarkdown(25), '# Output 25');
+
+    manager.clearTabHistory(25);
+    assert.equal(manager.getSummary(25), null);
+    assert.equal(manager.getLastMarkdown(25), null);
+  });
 });

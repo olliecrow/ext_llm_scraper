@@ -20,6 +20,7 @@ export class TaskState {
       Number(settings.concurrency ?? CONFIG.DEFAULTS.CONCURRENCY)
     );
     const requestedDelay = Number(settings.delay ?? CONFIG.DEFAULTS.DELAY_MS);
+    const requestedDepth = Math.trunc(Number(settings.maxDepth ?? CONFIG.DEFAULTS.MAX_DEPTH));
 
     this.settings = {
       crawlMode:
@@ -38,12 +39,22 @@ export class TaskState {
         Number.isFinite(requestedDelay) && requestedDelay > 0
           ? clamp(requestedDelay, 0, CONFIG.LIMITS.MAX_DELAY_MS)
           : 0,
+      maxDepth: clamp(
+        Number.isFinite(requestedDepth) ? requestedDepth : CONFIG.DEFAULTS.MAX_DEPTH,
+        CONFIG.LIMITS.MIN_DEPTH,
+        CONFIG.LIMITS.MAX_DEPTH
+      ),
     };
 
     this.queue = [this.startingUrl];
     this.overflow = [];
     this.overflowNotified = false;
     this.visited = new Set([this.startingUrl]);
+    this.depths = new Map([[this.startingUrl, 0]]);
+    this.failures = new Map();
+    this.skippedCount = 0;
+    this.logs = [];
+    this.lastStatus = 'Starting scraping task...';
     this.attempts = 0;
     this.inProgress = 0;
     this.nextStart = 0;
@@ -90,8 +101,12 @@ export class TaskState {
     return next;
   }
 
-  addToQueue(url) {
+  addToQueue(url, depth = 1) {
     if (!url) {
+      return false;
+    }
+
+    if (this.settings.maxDepth > 0 && depth > this.settings.maxDepth) {
       return false;
     }
 
@@ -104,6 +119,7 @@ export class TaskState {
     if (this.queue.length < backlogCap) {
       this.queue.push(normalized);
       this.visited.add(normalized);
+      this.depths.set(normalized, depth);
       return true;
     }
 
@@ -111,10 +127,55 @@ export class TaskState {
     if (this.overflow.length < overflowCap) {
       this.overflow.push(normalized);
       this.visited.add(normalized);
+      this.depths.set(normalized, depth);
       return true;
     }
 
     return false;
+  }
+
+  getDepth(url) {
+    const normalized = normalizeUrl(url);
+    return this.depths.get(normalized) ?? 0;
+  }
+
+  recordFailure(url, reason) {
+    const key = normalizeUrl(url) || String(url || '');
+    if (!key || this.failures.has(key)) {
+      return false;
+    }
+    if (this.failures.size >= this.settings.maxPages * 2) {
+      return false;
+    }
+    this.failures.set(key, String(reason || 'Unknown error'));
+    return true;
+  }
+
+  recordSkip() {
+    this.skippedCount += 1;
+  }
+
+  addLog(line) {
+    if (typeof line !== 'string' || !line.trim()) {
+      return;
+    }
+    this.logs.push(line);
+    if (this.logs.length > CONFIG.LIMITS.MAX_LOG_ENTRIES) {
+      this.logs.splice(0, this.logs.length - CONFIG.LIMITS.MAX_LOG_ENTRIES);
+    }
+  }
+
+  estimatedTotal(adjustInProgress = 0) {
+    if (!this.settings.crawlMode) {
+      return 1;
+    }
+    return Math.min(
+      this.settings.maxPages,
+      this.contentMap.size +
+        this.queue.length +
+        this.overflow.length +
+        Math.max(0, this.inProgress - adjustInProgress)
+    );
   }
 
   addContent(url, content) {

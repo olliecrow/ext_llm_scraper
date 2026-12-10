@@ -4,6 +4,7 @@
 export class MarkdownBuilder {
   constructor() {
     this.pages = [];
+    this.failures = [];
   }
 
   /**
@@ -31,18 +32,62 @@ export class MarkdownBuilder {
   }
 
   /**
+   * Records a failed page for inclusion in the failure summary
+   * @param {string} url - The failed page URL
+   * @param {string} reason - Failure reason
+   */
+  addFailure(url, reason) {
+    if (!url) {
+      return;
+    }
+    this.failures.push({
+      url: String(url),
+      reason: String(reason || 'Unknown error'),
+    });
+  }
+
+  /**
+   * Records multiple failures from an iterable of [url, reason] entries
+   * @param {Map|Iterable} failureMap - Failure entries
+   */
+  addFailures(failureMap) {
+    if (!failureMap) {
+      return;
+    }
+    for (const [url, reason] of failureMap) {
+      this.addFailure(url, reason);
+    }
+  }
+
+  /**
    * Builds the markdown string
    * @returns {string} - The complete markdown document
    */
   build() {
+    const failureSummary = this.buildFailureSummary();
     if (this.pages.length === 0) {
-      return '# No Content\n\nNo pages were successfully scraped.';
+      if (!failureSummary) {
+        return '# No Content\n\nNo pages were successfully scraped.';
+      }
+      return `# No Content\n\nNo pages were successfully scraped.\n\n${failureSummary}`;
     }
 
-    let markdown = this.buildTableOfContents();
-    markdown += this.buildContent();
+    return [this.buildTableOfContents(), this.buildContent(), failureSummary].join('');
+  }
 
-    return markdown;
+  /**
+   * Encodes characters that would break an angle-bracketed Markdown destination
+   * @param {string} url - URL to encode
+   * @returns {string}
+   */
+  encodeDestination(url) {
+    return String(url ?? '')
+      .replace(/\\/g, '%5C')
+      .replace(/</g, '%3C')
+      .replace(/>/g, '%3E')
+      .replace(/\r/g, '%0D')
+      .replace(/\n/g, '%0A')
+      .replace(/\s/g, (ch) => encodeURIComponent(ch));
   }
 
   /**
@@ -50,16 +95,16 @@ export class MarkdownBuilder {
    * @returns {string}
    */
   buildTableOfContents() {
-    let toc = '# Table of Contents\n\n';
+    const parts = ['# Table of Contents\n\n'];
 
     this.pages.forEach((page, index) => {
       const title = this.escapeMarkdown(page.title);
-      const destination = String(page.url).replace(/>/g, '%3E');
-      toc += `${index + 1}. [${title}](<${destination}>)\n`;
+      const destination = this.encodeDestination(page.url);
+      parts.push(`${index + 1}. [${title}](<${destination}>)\n`);
     });
 
-    toc += '\n---\n\n';
-    return toc;
+    parts.push('\n---\n\n');
+    return parts.join('');
   }
 
   /**
@@ -67,16 +112,38 @@ export class MarkdownBuilder {
    * @returns {string}
    */
   buildContent() {
-    let content = '';
+    const parts = [];
 
     this.pages.forEach((page) => {
-      content += `# ${this.escapeMarkdown(page.title)}\n`;
-      content += `**URL:** ${page.url}\n\n`;
-      content += `${page.content}\n\n`;
-      content += '---\n\n';
+      const safeUrl = String(page.url ?? '').replace(/[\r\n]+/g, '');
+      parts.push(
+        `# ${this.escapeMarkdown(page.title)}\n`,
+        `**URL:** ${safeUrl}\n\n`,
+        `${page.content}\n\n`,
+        '---\n\n'
+      );
     });
 
-    return content;
+    return parts.join('');
+  }
+
+  /**
+   * Builds the failed pages summary section
+   * @returns {string}
+   */
+  buildFailureSummary() {
+    if (this.failures.length === 0) {
+      return '';
+    }
+
+    const parts = ['# Failed Pages\n\n'];
+    for (const failure of this.failures) {
+      const safeUrl = this.encodeDestination(failure.url);
+      const safeReason = this.escapeMarkdown(failure.reason);
+      parts.push(`- <${safeUrl}> — ${safeReason}\n`);
+    }
+
+    return parts.join('');
   }
 
   /**
@@ -93,6 +160,7 @@ export class MarkdownBuilder {
       .replace(/\r\n/g, ' ')
       .replace(/[\r\n]/g, ' ')
       .replace(/\\/g, '\\\\')
+      .replace(/`/g, '\\`')
       .replace(/\*/g, '\\*')
       .replace(/_/g, '\\_')
       .replace(/\[/g, '\\[')

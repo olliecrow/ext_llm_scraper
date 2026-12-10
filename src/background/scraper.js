@@ -37,16 +37,22 @@ export class PageScraper {
     }
 
     if (!isValidUrl(url)) {
+      task.recordSkip();
       this.taskManager.sendStatus(task.taskId, {
         status: 'Skipping invalid URL',
+        failed: task.failures.size,
+        skipped: task.skippedCount,
         debug: `Invalid URL: ${url}`,
       });
       return false;
     }
 
     if (hasExcludedExtension(url, CONFIG.EXCLUDED_EXTENSIONS)) {
+      task.recordSkip();
       this.taskManager.sendStatus(task.taskId, {
         status: 'Skipping non-HTML resource',
+        failed: task.failures.size,
+        skipped: task.skippedCount,
         debug: `Ignored by extension filter: ${url}`,
       });
       return false;
@@ -143,23 +149,29 @@ export class PageScraper {
         textContent: content.content,
       });
 
-      this.enqueueDiscoveredLinks(task, content.links);
+      this.enqueueDiscoveredLinks(task, content.links, task.getDepth(url) + 1);
 
       const saved = task.contentMap.size;
       this.taskManager.sendStatus(task.taskId, {
         status: `Scraped ${saved} page(s)`,
         processed: saved,
-        total: Math.min(
-          task.settings.maxPages,
-          saved + task.queue.length + task.overflow.length + Math.max(0, task.inProgress - 1)
-        ),
+        total: task.estimatedTotal(1),
+        failed: task.failures.size,
+        skipped: task.skippedCount,
         debug: `Captured ${url}`,
       });
 
       return true;
     } catch (error) {
+      if (!task.abort) {
+        task.recordFailure(url, error?.message || 'Unknown error');
+      }
       this.taskManager.sendStatus(task.taskId, {
         status: 'Page scraping failed',
+        processed: task.contentMap.size,
+        total: task.estimatedTotal(1),
+        failed: task.failures.size,
+        skipped: task.skippedCount,
         debug: `Failed to scrape ${url}: ${error.message}`,
       });
       return false;
@@ -177,14 +189,17 @@ export class PageScraper {
     if (isSameSite(task.startingUrl, landedUrl || '')) {
       return false;
     }
+    task.recordSkip();
     this.taskManager.sendStatus(task.taskId, {
       status: 'Skipping redirect off this site',
+      failed: task.failures.size,
+      skipped: task.skippedCount,
       debug: `Redirect left the site: ${url} -> ${landedUrl || 'a site without access'}`,
     });
     return true;
   }
 
-  enqueueDiscoveredLinks(task, links) {
+  enqueueDiscoveredLinks(task, links, depth = 1) {
     if (!task || !task.settings.crawlMode || !Array.isArray(links)) {
       return;
     }
@@ -204,7 +219,7 @@ export class PageScraper {
         continue;
       }
 
-      if (task.addToQueue(link)) {
+      if (task.addToQueue(link, depth)) {
         added += 1;
       }
     }
@@ -322,8 +337,11 @@ export class PageScraper {
           });
           return null;
         }
+        task.recordFailure(url, `HTTP ${response.status}`);
         this.taskManager.sendStatus(task.taskId, {
           status: `Skipping HTTP ${response.status} page`,
+          failed: task.failures.size,
+          skipped: task.skippedCount,
           debug: `HTTP ${response.status} for ${url}`,
         });
         return false;
@@ -336,8 +354,11 @@ export class PageScraper {
       }
       if (!PAGE_CONTENT_TYPE.test(contentType)) {
         await cancelBody(response);
+        task.recordSkip();
         this.taskManager.sendStatus(task.taskId, {
           status: 'Skipping non-HTML resource',
+          failed: task.failures.size,
+          skipped: task.skippedCount,
           debug: `Ignored by content type: ${url}`,
         });
         return false;
@@ -350,6 +371,7 @@ export class PageScraper {
       if (isPlainText) {
         const trimmed = html.trim();
         if (!trimmed) {
+          task.recordSkip();
           return false;
         }
         const finalUrl = response.url || url;

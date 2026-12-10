@@ -1,6 +1,7 @@
 import { TaskManager } from './taskManager.js';
 import { PageScraper } from './scraper.js';
 import { MarkdownBuilder } from './markdownBuilder.js';
+import { CONFIG } from '../shared/config.js';
 import { generateFilename, splitText } from '../shared/utils.js';
 import { ensureOffscreenDocument, holdOffscreenDocument } from './offscreenDoc.js';
 
@@ -73,33 +74,68 @@ export function installBackground(chromeApi, services = {}) {
 
   async function saveResults(task) {
     const saved = task.contentMap.size;
+    const failed = task.failures.size;
+    const skipped = task.skippedCount;
     if (saved > 0) {
       const builder = new MarkdownBuilder();
       builder.addFromContentMap(task.contentMap);
-      const result = await attemptDownload(task, builder.build());
+      builder.addFailures(task.failures);
+      const markdown = builder.build();
+      const hasMarkdown = markdown.length > 0 && markdown.length <= CONFIG.LIMITS.MAX_COPY_CHARS;
+      const result = await attemptDownload(task, markdown);
       if (result.ok) {
         const base = task.abort ? `Stopped. Saved ${saved} page(s).` : 'Scraping complete';
+        const status = `${base} ${result.filename}`;
         taskManager.sendStatus(task.taskId, {
           done: true,
-          status: `${base} ${result.filename}`,
+          status,
           processed: saved,
           total: saved,
+          failed,
+          skipped,
+          hasMarkdown,
         });
+        taskManager.recordSummary(
+          task.taskId,
+          { status, processed: saved, total: saved, failed, skipped, logs: task.logs },
+          markdown
+        );
       } else {
+        const status = 'Scraping finished, but the download failed';
         taskManager.sendStatus(task.taskId, {
           done: true,
-          status: 'Scraping finished, but the download failed',
+          status,
           debug: result.error,
           processed: saved,
           total: saved,
+          failed,
+          skipped,
+          hasMarkdown,
         });
+        taskManager.recordSummary(
+          task.taskId,
+          { status, processed: saved, total: saved, failed, skipped, logs: task.logs },
+          markdown
+        );
       }
     } else {
+      const status = task.abort ? 'Stopped' : 'No pages saved';
       taskManager.sendStatus(task.taskId, {
         done: true,
-        status: task.abort ? 'Stopped' : 'No pages saved',
+        status,
         processed: 0,
         total: 0,
+        failed,
+        skipped,
+        hasMarkdown: false,
+      });
+      taskManager.recordSummary(task.taskId, {
+        status,
+        processed: 0,
+        total: 0,
+        failed,
+        skipped,
+        logs: task.logs,
       });
     }
   }
@@ -226,18 +262,64 @@ export function installBackground(chromeApi, services = {}) {
     }
 
     if (message.action === 'status') {
-      const task = typeof message.tabId === 'number' ? taskManager.getTask(message.tabId) : null;
-      if (!task) {
-        sendResponse({ success: true, running: false, status: 'Ready', processed: 0, total: 0 });
-      } else {
+      const tabId = typeof message.tabId === 'number' ? message.tabId : null;
+      const task = tabId !== null ? taskManager.getTask(tabId) : null;
+      if (task) {
         const saved = task.contentMap.size;
         sendResponse({
           success: true,
           running: true,
-          status: saved > 0 ? `Scraped ${saved} page(s)` : 'Scraping',
+          stopping: Boolean(task.abort),
+          status: task.abort
+            ? 'Stopping task...'
+            : task.lastStatus || (saved > 0 ? `Scraped ${saved} page(s)` : 'Scraping'),
           processed: saved,
-          total: task.settings.maxPages,
+          total: task.estimatedTotal(),
+          failed: task.failures.size,
+          skipped: task.skippedCount,
+          logs: [...task.logs],
+          hasMarkdown: false,
         });
+      } else {
+        const summary = tabId !== null ? taskManager.getSummary(tabId) : null;
+        if (summary) {
+          sendResponse({
+            success: true,
+            running: false,
+            stopping: false,
+            status: summary.status,
+            processed: summary.processed,
+            total: summary.total,
+            failed: summary.failed,
+            skipped: summary.skipped,
+            logs: [...summary.logs],
+            hasMarkdown: summary.hasMarkdown,
+          });
+        } else {
+          sendResponse({
+            success: true,
+            running: false,
+            stopping: false,
+            status: 'Ready',
+            processed: 0,
+            total: 0,
+            failed: 0,
+            skipped: 0,
+            logs: [],
+            hasMarkdown: false,
+          });
+        }
+      }
+      return false;
+    }
+
+    if (message.action === 'get-last-markdown') {
+      const markdown =
+        typeof message.tabId === 'number' ? taskManager.getLastMarkdown(message.tabId) : null;
+      if (markdown) {
+        sendResponse({ success: true, markdown });
+      } else {
+        sendResponse({ success: false, error: 'No copyable output available' });
       }
       return false;
     }
@@ -265,6 +347,10 @@ export function installBackground(chromeApi, services = {}) {
     port.onDisconnect.addListener(() => {
       taskManager.unsubscribe(port);
     });
+  });
+
+  chromeApi.tabs?.onRemoved?.addListener((tabId) => {
+    taskManager.clearTabHistory(tabId);
   });
 
   return { taskManager, scraper, processTask };

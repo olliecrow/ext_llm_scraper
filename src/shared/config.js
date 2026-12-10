@@ -10,12 +10,17 @@ export const CONFIG = {
     MAX_CONCURRENCY: 15,
     MIN_CONCURRENCY: 1,
     MAX_DELAY_MS: 60000,
+    MAX_DEPTH: 20,
+    MIN_DEPTH: 0,
+    MAX_LOG_ENTRIES: 50,
+    MAX_COPY_CHARS: 2_000_000,
   },
   DEFAULTS: {
     CONCURRENCY: 3,
     MAX_PAGES: 50,
     DELAY_MS: 0,
     CRAWL_MODE: false,
+    MAX_DEPTH: 0,
   },
   TRACKING_PARAMS: [
     'utm_source',

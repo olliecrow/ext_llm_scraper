@@ -120,4 +120,46 @@ describe('Markdown Builder', () => {
     assert.ok(tocSection.includes('2. [A Page]'));
     assert.ok(tocSection.includes('3. [M Page]'));
   });
+
+  test('encodes unsafe TOC link characters, strips newlines in URL line, and escapes backticks', () => {
+    const builder = new MarkdownBuilder();
+    builder.addPage('https://example.com/a<b>c\\d e\r\nf', 'Use `code` safely', 'Body content');
+    const result = builder.build();
+    const tocLine = result.split('\n').find((line) => line.startsWith('1. '));
+
+    assert.equal(
+      tocLine,
+      '1. [Use \\`code\\` safely](<https://example.com/a%3Cb%3Ec%5Cd%20e%0D%0Af>)'
+    );
+    assert.ok(result.includes('# Use \\`code\\` safely'));
+    assert.ok(result.includes('**URL:** https://example.com/a<b>c\\d ef\n\n'));
+  });
+
+  test('appends Failed Pages summary only when failures are recorded', () => {
+    const clean = new MarkdownBuilder();
+    clean.addPage('https://example.com/ok', 'OK', 'Clean body');
+    assert.equal(clean.build().includes('# Failed Pages'), false);
+
+    const withFailures = new MarkdownBuilder();
+    withFailures.addPage('https://example.com/ok', 'OK', 'Clean body');
+    withFailures.addFailures(
+      new Map([
+        ['https://example.com/missing', 'HTTP 404'],
+        ['https://example.com/bad>url', 'Failed with `error`'],
+      ])
+    );
+    const result = withFailures.build();
+
+    assert.ok(result.includes('# Failed Pages\n\n'));
+    assert.ok(result.includes('- <https://example.com/missing> — HTTP 404\n'));
+    assert.ok(result.includes('- <https://example.com/bad%3Eurl> — Failed with \\`error\\`\n'));
+
+    const onlyFailures = new MarkdownBuilder();
+    onlyFailures.addFailure('https://example.com/fail', 'Tab load timeout');
+    const emptyResult = onlyFailures.build();
+    assert.ok(emptyResult.includes('# No Content'));
+    assert.ok(
+      emptyResult.includes('# Failed Pages\n\n- <https://example.com/fail> — Tab load timeout\n')
+    );
+  });
 });

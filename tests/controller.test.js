@@ -249,20 +249,40 @@ describe('background controller', () => {
     });
   });
 
-  test('reports running status for the current tab', () => {
+  test('reports running, stopping, and post-completion status for the current tab', async () => {
+    let releaseTask;
     const taskManager = new TaskManager();
     installBackground(chrome, {
       taskManager,
-      scraper: { scrape: () => new Promise(() => undefined) },
+      scraper: {
+        async scrape(task, url) {
+          task.recordFailure('https://example.com/err', 'HTTP 404');
+          task.recordSkip();
+          await new Promise((resolve) => {
+            releaseTask = resolve;
+          });
+          task.addContent(url, { title: 'Live', textContent: 'Live markdown body' });
+          return true;
+        },
+      },
     });
     const listener = lastCallArg(chrome.runtime.onMessage.addListener);
 
     assert.deepEqual(dispatch(listener, { action: 'status', tabId: 11 }), {
       success: true,
       running: false,
+      stopping: false,
       status: 'Ready',
       processed: 0,
       total: 0,
+      failed: 0,
+      skipped: 0,
+      logs: [],
+      hasMarkdown: false,
+    });
+    assert.deepEqual(dispatch(listener, { action: 'get-last-markdown', tabId: 11 }), {
+      success: false,
+      error: 'No copyable output available',
     });
 
     dispatch(listener, {
@@ -271,13 +291,56 @@ describe('background controller', () => {
       startingUrl: 'https://example.com/live',
       settings: { maxPages: 4, concurrency: 1, crawlMode: false },
     });
+    await waitFor(() => typeof releaseTask === 'function');
 
     assert.partialDeepStrictEqual(dispatch(listener, { action: 'status', tabId: 11 }), {
       success: true,
       running: true,
+      stopping: false,
       processed: 0,
-      total: 4,
+      total: 1,
+      failed: 1,
+      skipped: 1,
+      hasMarkdown: false,
     });
+
+    dispatch(listener, { action: 'stop', tabId: 11 });
+    assert.partialDeepStrictEqual(dispatch(listener, { action: 'status', tabId: 11 }), {
+      success: true,
+      running: true,
+      stopping: true,
+      status: 'Stopping task...',
+    });
+
+    releaseTask();
+    await waitFor(() => taskManager.getTask(11) === null);
+
+    const completed = dispatch(listener, { action: 'status', tabId: 11 });
+    assert.partialDeepStrictEqual(completed, {
+      success: true,
+      running: false,
+      stopping: false,
+      processed: 1,
+      total: 1,
+      failed: 1,
+      skipped: 1,
+      hasMarkdown: true,
+    });
+    assert.ok(completed.logs.length > 0);
+
+    const copyResponse = dispatch(listener, { action: 'get-last-markdown', tabId: 11 });
+    assert.equal(copyResponse.success, true);
+    assert.ok(copyResponse.markdown.includes('Live markdown body'));
+    assert.ok(copyResponse.markdown.includes('# Failed Pages'));
+    assert.ok(copyResponse.markdown.includes('https://example.com/err'));
+
+    const onRemoved = lastCallArg(chrome.tabs.onRemoved.addListener);
+    onRemoved(11);
+    assert.deepEqual(dispatch(listener, { action: 'get-last-markdown', tabId: 11 }), {
+      success: false,
+      error: 'No copyable output available',
+    });
+    assert.equal(dispatch(listener, { action: 'status', tabId: 11 }).status, 'Ready');
   });
 
   test('does not start a task for a foreign or tab sender', () => {
@@ -524,6 +587,11 @@ describe('background controller', () => {
     assert.equal(downloads.length, 1);
     const text = await downloadedText();
     assert.ok(text.includes(body));
+    assert.equal(dispatch(listener, { action: 'status', tabId: 30 }).hasMarkdown, false);
+    assert.deepEqual(dispatch(listener, { action: 'get-last-markdown', tabId: 30 }), {
+      success: false,
+      error: 'No copyable output available',
+    });
   });
 
   test('discards stored pieces when a piece is rejected', async () => {

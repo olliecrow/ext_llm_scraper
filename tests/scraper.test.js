@@ -1225,6 +1225,70 @@ describe('PageScraper', () => {
     assert.equal(task.contentMap.size, 0);
     assert.equal(task.queue.includes('https://example.com/next'), false);
   });
+
+  test('propagates crawl depth and tracks failures and skips in status updates', async () => {
+    const depthTask = new TaskState(12, 'https://example.com', {
+      maxPages: 10,
+      crawlMode: true,
+      maxDepth: 1,
+    });
+    const statuses = [];
+    taskManager.sendStatus = (_id, data) => {
+      statuses.push(data);
+    };
+
+    // Depth 0 -> queues depth 1 link
+    queueExecuteScript(chrome, [
+      [{ result: null }],
+      [
+        {
+          result: {
+            url: 'https://example.com',
+            title: 'Home',
+            content: 'Home content',
+            links: ['https://example.com/level-1'],
+          },
+        },
+      ],
+    ]);
+    assert.equal(await scraper.scrape(depthTask, 'https://example.com'), true);
+    assert.equal(depthTask.getDepth('https://example.com/level-1'), 1);
+    assert.ok(depthTask.queue.includes('https://example.com/level-1'));
+
+    // Depth 1 -> depth 2 link is rejected by maxDepth: 1
+    depthTask.nextStart = 0;
+    queueExecuteScript(chrome, [
+      [{ result: null }],
+      [
+        {
+          result: {
+            url: 'https://example.com/level-1',
+            title: 'Level 1',
+            content: 'Level 1 content',
+            links: ['https://example.com/level-2'],
+          },
+        },
+      ],
+    ]);
+    assert.equal(await scraper.scrape(depthTask, 'https://example.com/level-1'), true);
+    assert.equal(depthTask.queue.includes('https://example.com/level-2'), false);
+
+    // Record skip and failure counts
+    depthTask.nextStart = 0;
+    assert.equal(await scraper.scrape(depthTask, 'https://example.com/doc.pdf'), false);
+    assert.equal(depthTask.skippedCount, 1);
+
+    globalThis.fetch = mock.fn(async (url) => ({
+      url,
+      status: 404,
+      headers: { get: () => 'text/html' },
+      body: { cancel: async () => undefined },
+    }));
+    depthTask.nextStart = 0;
+    assert.equal(await scraper.scrape(depthTask, 'https://example.com/not-found'), false);
+    assert.equal(depthTask.failures.get('https://example.com/not-found'), 'HTTP 404');
+    assert.ok(statuses.some((s) => s.failed === 1 && s.skipped === 1));
+  });
 });
 
 describe('extractPageContent', () => {
