@@ -41,9 +41,12 @@ export class TaskState {
     };
 
     this.queue = [this.startingUrl];
+    this.overflow = [];
+    this.overflowNotified = false;
     this.visited = new Set([this.startingUrl]);
     this.attempts = 0;
     this.inProgress = 0;
+    this.nextStart = 0;
     this.abort = false;
     this.abortController = new AbortController();
 
@@ -51,7 +54,7 @@ export class TaskState {
   }
 
   canSchedule() {
-    if (this.abort || this.queue.length === 0) {
+    if (this.abort || (this.queue.length === 0 && this.overflow.length === 0)) {
       return false;
     }
 
@@ -59,7 +62,7 @@ export class TaskState {
       return false;
     }
 
-    if (this.attempts >= this.settings.maxPages * 2) {
+    if (this.attempts + this.inProgress >= this.settings.maxPages * 2) {
       return false;
     }
 
@@ -74,11 +77,17 @@ export class TaskState {
   stop() {
     this.abort = true;
     this.queue = [];
+    this.overflow = [];
     this.abortController.abort();
   }
 
   getNextUrl() {
-    return this.queue.shift() ?? null;
+    const next = this.queue.shift() ?? this.overflow.shift() ?? null;
+    const backlogCap = Math.min(CONFIG.LIMITS.MAX_PAGES, this.settings.maxPages * 4);
+    while (this.queue.length < backlogCap && this.overflow.length > 0) {
+      this.queue.push(this.overflow.shift());
+    }
+    return next;
   }
 
   addToQueue(url) {
@@ -92,13 +101,20 @@ export class TaskState {
     }
 
     const backlogCap = Math.min(CONFIG.LIMITS.MAX_PAGES, this.settings.maxPages * 4);
-    if (this.queue.length >= backlogCap) {
-      return false;
+    if (this.queue.length < backlogCap) {
+      this.queue.push(normalized);
+      this.visited.add(normalized);
+      return true;
     }
 
-    this.queue.push(normalized);
-    this.visited.add(normalized);
-    return true;
+    const overflowCap = Math.min(CONFIG.LIMITS.MAX_PAGES * 2, this.settings.maxPages * 16);
+    if (this.overflow.length < overflowCap) {
+      this.overflow.push(normalized);
+      this.visited.add(normalized);
+      return true;
+    }
+
+    return false;
   }
 
   addContent(url, content) {
@@ -107,6 +123,7 @@ export class TaskState {
       return false;
     }
 
+    this.visited.add(normalized);
     this.contentMap.set(normalized, {
       title: content?.title ?? url,
       textContent: content?.textContent ?? '',

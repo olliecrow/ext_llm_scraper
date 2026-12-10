@@ -12,10 +12,11 @@ const createTask = () =>
   new TaskState(1, 'https://example.com', { maxPages: 5, concurrency: 1, crawlMode: true });
 
 function queueExecuteScript(chromeApi, results) {
+  const base = chromeApi.scripting.executeScript.mock.callCount();
   results.forEach((result, index) => {
     chromeApi.scripting.executeScript.mock.mockImplementationOnce(
       () => Promise.resolve(result),
-      index
+      base + index
     );
   });
 }
@@ -89,7 +90,7 @@ describe('PageScraper', () => {
   test('reports one saved page after a failed attempt', async () => {
     chrome.tabs.create.mock.mockImplementationOnce(() => Promise.reject(new Error('no tab')), 0);
     await scraper.scrape(task, 'https://example.com/missing');
-    scraper.nextStart = 0;
+    task.nextStart = 0;
     queueExecuteScript(chrome, [
       [{ result: null }],
       [
@@ -351,7 +352,7 @@ describe('PageScraper', () => {
         assert.match(body, /Café/);
         return { url: pageUrl, title: 'Meta', content: text, links: [] };
       });
-      scraper.nextStart = 0;
+      task.nextStart = 0;
       const tabsBefore = chrome.tabs.create.mock.callCount();
 
       assert.equal(await scraper.scrape(task, pageUrl), true, meta);
@@ -409,7 +410,7 @@ describe('PageScraper', () => {
         headers: { get: () => 'text/html' },
         body: new Response(Buffer.from(html, 'utf8')).body,
       }));
-      scraper.nextStart = 0;
+      task.nextStart = 0;
 
       assert.equal(await scraper.scrape(task, pageUrl), true, meta);
       assert.equal(task.contentMap.get(pageUrl).textContent, text, meta);
@@ -535,7 +536,7 @@ describe('PageScraper', () => {
         seen = body;
         return { url: pageUrl, title: 'Bom', content: text, links: [] };
       });
-      scraper.nextStart = 0;
+      task.nextStart = 0;
 
       assert.equal(await scraper.scrape(task, pageUrl), true, item.name);
       assert.equal(chrome.tabs.create.mock.callCount(), 0, item.name);
@@ -674,7 +675,7 @@ describe('PageScraper', () => {
 
   test('stop ends the wait for a reserved start', async () => {
     task.settings.delay = 60000;
-    scraper.nextStart = Date.now() + 60000;
+    task.nextStart = Date.now() + 60000;
     const run = scraper.scrape(task, 'https://example.com/later');
     task.stop();
 
@@ -800,7 +801,7 @@ describe('PageScraper', () => {
         headers: { get: () => type },
         text: async () => 'body { color: red; }'.repeat(20),
       }));
-      scraper.nextStart = 0;
+      task.nextStart = 0;
 
       const result = await scraper.scrape(task, 'https://example.com/asset');
 
@@ -896,6 +897,333 @@ describe('PageScraper', () => {
 
     assert.equal(result, true);
     assert.ok(statuses.some((status) => status.debug === 'Readability was not injected'));
+  });
+
+  test('isolates start-time pacing across separate tasks', () => {
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 2_000_000 });
+    try {
+      const taskA = new TaskState(1, 'https://example.com', { delay: 5000 });
+      const taskB = new TaskState(2, 'https://example.org', { delay: 5000 });
+
+      assert.equal(scraper.reserveStart(taskA), 2_000_000);
+      assert.equal(scraper.reserveStart(taskA), 2_005_000);
+      assert.equal(scraper.reserveStart(taskB), 2_000_000);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  test('sends Accept header and cancels body on off-site redirect, non-HTML, empty type, and HTTP errors', async () => {
+    const seenHeaders = [];
+    const makeBody = () => {
+      let cancelled = 0;
+      return {
+        body: {
+          cancel: async () => {
+            cancelled += 1;
+          },
+        },
+        getCancelled: () => cancelled,
+      };
+    };
+
+    const cases = [
+      {
+        name: 'off-site redirect',
+        url: 'https://example.com/redirect',
+        responseUrl: 'https://other.example/out',
+        status: 200,
+        contentType: 'text/html',
+        expected: false,
+      },
+      {
+        name: 'non-HTML content-type',
+        url: 'https://example.com/binary',
+        responseUrl: 'https://example.com/binary',
+        status: 200,
+        contentType: 'application/octet-stream',
+        expected: false,
+      },
+      {
+        name: 'empty content-type',
+        url: 'https://example.com/empty-ct',
+        responseUrl: 'https://example.com/empty-ct',
+        status: 200,
+        contentType: '',
+        expected: true,
+      },
+      {
+        name: 'HTTP 404',
+        url: 'https://example.com/missing',
+        responseUrl: 'https://example.com/missing',
+        status: 404,
+        contentType: 'text/html',
+        expected: false,
+      },
+      {
+        name: 'HTTP 500',
+        url: 'https://example.com/error',
+        responseUrl: 'https://example.com/error',
+        status: 500,
+        contentType: 'text/html',
+        expected: false,
+      },
+      {
+        name: 'HTTP 403 tab fallback',
+        url: 'https://example.com/protected',
+        responseUrl: 'https://example.com/protected',
+        status: 403,
+        contentType: 'text/html',
+        expected: true,
+      },
+      {
+        name: 'HTTP 406 tab fallback',
+        url: 'https://example.com/not-acceptable',
+        responseUrl: 'https://example.com/not-acceptable',
+        status: 406,
+        contentType: 'text/html',
+        expected: true,
+      },
+    ];
+
+    for (const item of cases) {
+      const tracker = makeBody();
+      globalThis.fetch = mock.fn(async (_url, options) => {
+        seenHeaders.push(options?.headers?.Accept);
+        return {
+          url: item.responseUrl,
+          status: item.status,
+          headers: { get: () => item.contentType },
+          body: tracker.body,
+        };
+      });
+      if (item.expected) {
+        queueExecuteScript(chrome, [
+          [{ result: null }],
+          [
+            {
+              result: { url: item.url, title: item.name, content: 'Tab fallback body', links: [] },
+            },
+          ],
+        ]);
+      }
+      task.nextStart = 0;
+
+      const result = await scraper.scrape(task, item.url);
+
+      assert.equal(result, item.expected, item.name);
+      assert.equal(tracker.getCancelled(), 1, `body should cancel for ${item.name}`);
+    }
+
+    assert.ok(
+      seenHeaders.every(
+        (header) => header === 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1'
+      )
+    );
+    assert.equal(chrome.tabs.create.mock.callCount(), 3);
+    assert.equal(task.contentMap.has('https://example.com/missing'), false);
+    assert.equal(task.contentMap.has('https://example.com/error'), false);
+    assert.equal(task.contentMap.has('https://example.com/protected'), true);
+    assert.equal(task.contentMap.has('https://example.com/not-acceptable'), true);
+  });
+
+  test('short-circuits text/plain without offscreen parsing and skips empty plain text', async () => {
+    globalThis.fetch = mock.fn(async () => ({
+      url: 'https://example.com/readme.txt',
+      status: 200,
+      headers: { get: () => 'text/plain; charset=utf-8' },
+      text: async () => '  Short plain text note  ',
+    }));
+
+    const ok = await scraper.scrape(task, 'https://example.com/readme.txt');
+
+    assert.equal(ok, true);
+    assert.equal(chrome.runtime.sendMessage.mock.callCount(), 0);
+    assert.equal(chrome.tabs.create.mock.callCount(), 0);
+    assert.deepEqual(task.contentMap.get('https://example.com/readme.txt'), {
+      title: 'https://example.com/readme.txt',
+      textContent: 'Short plain text note',
+    });
+
+    globalThis.fetch = mock.fn(async () => ({
+      url: 'https://example.com/empty.txt',
+      status: 200,
+      headers: { get: () => 'text/plain' },
+      text: async () => '   \n\t  ',
+    }));
+    task.nextStart = 0;
+
+    const empty = await scraper.scrape(task, 'https://example.com/empty.txt');
+
+    assert.equal(empty, false);
+    assert.equal(chrome.tabs.create.mock.callCount(), 0);
+    assert.equal(task.contentMap.has('https://example.com/empty.txt'), false);
+  });
+
+  test('falls back to short static content when tab scrape throws or returns empty', async () => {
+    globalThis.fetch = mock.fn(async (url) => ({
+      url,
+      status: 200,
+      headers: { get: () => 'text/html' },
+      text: async () => '<html><body>Short static answer</body></html>',
+    }));
+    chrome.runtime.sendMessage.mock.mockImplementation(async ({ url }) => ({
+      title: 'Short Title',
+      content: 'Short static answer',
+      links: ['https://example.com/from-short'],
+      url,
+    }));
+
+    // Case 1: tab creation throws
+    chrome.tabs.create.mock.mockImplementationOnce(() => Promise.reject(new Error('tab boom')), 0);
+    assert.equal(await scraper.scrape(task, 'https://example.com/short-throw'), true);
+    assert.equal(
+      task.contentMap.get('https://example.com/short-throw').textContent,
+      'Short static answer'
+    );
+    assert.ok(task.queue.includes('https://example.com/from-short'));
+
+    // Case 2: tab returns empty content
+    task.nextStart = 0;
+    queueExecuteScript(chrome, [
+      [{ result: null }],
+      [
+        {
+          result: { url: 'https://example.com/short-empty', title: '', content: '   ', links: [] },
+        },
+      ],
+    ]);
+    assert.equal(await scraper.scrape(task, 'https://example.com/short-empty'), true);
+    assert.equal(
+      task.contentMap.get('https://example.com/short-empty').textContent,
+      'Short static answer'
+    );
+
+    // Case 3: user abort does NOT save short static fallback
+    task.nextStart = 0;
+    chrome.tabs.create.mock.mockImplementationOnce(() => {
+      task.stop();
+      return Promise.reject(new Error('aborted'));
+    }, chrome.tabs.create.mock.callCount());
+    assert.equal(await scraper.scrape(task, 'https://example.com/short-abort'), false);
+    assert.equal(task.contentMap.has('https://example.com/short-abort'), false);
+  });
+
+  test('re-checks same-site after the 600ms hash-route wait before injecting scripts', async () => {
+    let getCalls = 0;
+    chrome.tabs.get.mock.mockImplementation((tabId, callback) => {
+      if (typeof callback === 'function') {
+        callback({ id: tabId, status: 'complete', url: 'https://example.com/#/redirect' });
+        return undefined;
+      }
+      getCalls += 1;
+      const url = getCalls === 1 ? 'https://example.com/#/redirect' : 'https://other.example/evil';
+      return Promise.resolve({ id: tabId, status: 'complete', url });
+    });
+
+    const result = await scraper.scrape(task, 'https://example.com/#/redirect');
+
+    assert.equal(result, false);
+    assert.equal(getCalls, 2);
+    assert.equal(chrome.scripting.executeScript.mock.callCount(), 0);
+    assert.equal(task.contentMap.size, 0);
+  });
+
+  test('waitForTabLoad rejects immediately when the tab is removed or reports lastError', async () => {
+    let removedListener = null;
+    chrome.tabs.onRemoved.addListener.mock.mockImplementation((fn) => {
+      removedListener = fn;
+    });
+    chrome.tabs.get.mock.mockImplementation((tabId, callback) => {
+      callback({ id: tabId, status: 'loading' });
+    });
+
+    const waitRemoved = scraper.waitForTabLoad(42, task.signal);
+    assert.equal(typeof removedListener, 'function');
+    removedListener(99);
+    removedListener(42);
+    await assert.rejects(waitRemoved, /Tab was closed/);
+    assert.equal(chrome.tabs.onRemoved.removeListener.mock.callCount(), 1);
+
+    chrome.tabs.get.mock.mockImplementation((_tabId, callback) => {
+      chrome.runtime.lastError = { message: 'No tab with id: 77' };
+      callback(undefined);
+      chrome.runtime.lastError = null;
+    });
+
+    await assert.rejects(scraper.waitForTabLoad(77, task.signal), /No tab with id: 77/);
+  });
+
+  test('ignores commented meta charset tags and meta tags after 16 KiB', async () => {
+    const text = 'Clean UTF-8 content. '.repeat(12);
+    const pad = 'a'.repeat(17000);
+    const html = `<!doctype html><html><head><!-- <meta charset="iso-8859-1"> --></head><body><p>${text}</p>${pad}<meta charset="iso-8859-1"></body></html>`;
+    globalThis.fetch = mock.fn(async (url) => ({
+      url,
+      status: 200,
+      headers: { get: () => 'text/html' },
+      body: new Response(Buffer.from(html, 'utf8')).body,
+    }));
+    chrome.runtime.sendMessage.mock.mockImplementation(async ({ url }) => ({
+      url,
+      title: 'UTF8',
+      content: text,
+      links: [],
+    }));
+
+    assert.equal(await scraper.scrape(task, 'https://example.com/commented-meta'), true);
+    assert.equal(chrome.tabs.create.mock.callCount(), 0);
+  });
+
+  test('emits overflow debug note once when queue cap is exceeded', () => {
+    const smallTask = new TaskState(9, 'https://example.com', { maxPages: 1, crawlMode: true });
+    const debugs = [];
+    taskManager.sendStatus = (_id, data) => {
+      if (data.debug) {
+        debugs.push(data.debug);
+      }
+    };
+
+    scraper.enqueueDiscoveredLinks(smallTask, [
+      'https://example.com/1',
+      'https://example.com/2',
+      'https://example.com/3',
+      'https://example.com/4',
+      'https://example.com/5',
+    ]);
+    scraper.enqueueDiscoveredLinks(smallTask, ['https://example.com/6']);
+
+    const overflowMessages = debugs.filter((line) => /overflow/i.test(line));
+    assert.equal(overflowMessages.length, 1);
+    assert.equal(smallTask.overflow.length, 3);
+  });
+
+  test('does not save content or enqueue links when aborted right after extraction', async () => {
+    queueExecuteScript(chrome, [
+      [{ result: null }],
+      [
+        {
+          result: {
+            url: 'https://example.com/race',
+            title: 'Race',
+            content: 'Extracted content',
+            links: ['https://example.com/next'],
+          },
+        },
+      ],
+    ]);
+    const originalExtract = scraper.extractContent.bind(scraper);
+    scraper.extractContent = async (tabId) => {
+      const result = await originalExtract(tabId);
+      task.abort = true;
+      return result;
+    };
+
+    const ok = await scraper.scrape(task, 'https://example.com/race');
+
+    assert.equal(ok, false);
+    assert.equal(task.contentMap.size, 0);
+    assert.equal(task.queue.includes('https://example.com/next'), false);
   });
 });
 

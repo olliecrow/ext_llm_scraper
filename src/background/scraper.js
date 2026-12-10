@@ -6,19 +6,28 @@ import { ensureOffscreenDocument } from './offscreenDoc.js';
 const STATIC_TEXT_LIMIT = 2_000_000;
 const STATIC_TEXT_MINIMUM = 100;
 const PAGE_CONTENT_TYPE = /^\s*(text\/html|application\/xhtml\+xml|text\/plain)\s*(;|$)/i;
+const PLAIN_TEXT_CONTENT_TYPE = /^\s*text\/plain\s*(;|$)/i;
+const STATIC_ACCEPT_HEADER = 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1';
+
+async function cancelBody(response) {
+  try {
+    await response?.body?.cancel?.();
+  } catch {
+    // Ignore errors when a body stream is already closed or locked.
+  }
+}
 
 export class PageScraper {
   constructor(taskManager, chromeApi = globalThis.chrome) {
     this.taskManager = taskManager;
     this.chrome = chromeApi;
-    this.nextStart = 0;
   }
 
   reserveStart(task) {
     const gap = task.settings.delay > 0 ? task.settings.delay : CONFIG.TIMEOUTS.BETWEEN_REQUESTS;
     const now = Date.now();
-    const startAt = Math.max(now, this.nextStart ?? 0);
-    this.nextStart = startAt + gap;
+    const startAt = Math.max(now, task.nextStart ?? 0);
+    task.nextStart = startAt + gap;
     return startAt;
   }
 
@@ -63,39 +72,66 @@ export class PageScraper {
         return false;
       }
 
-      let content = fetched;
+      const staticFallback = fetched?.isShortStatic ? fetched : null;
+      let content = staticFallback ? null : fetched;
       if (!content) {
-        if (task.abort) {
-          return false;
-        }
-        tab = await this.chrome.tabs.create({ url, active: false });
-        if (!tab || typeof tab.id !== 'number') {
-          throw new Error('Failed to create background tab');
-        }
-
-        await this.waitForTabLoad(tab.id, task.signal);
-        if (task.abort) {
-          return false;
-        }
-
-        // A redirect can land on another site. Chrome hides tab.url for a
-        // site without access, so a missing URL also counts as off the site.
-        const loaded = await this.chrome.tabs.get(tab.id);
-        if (this.leftSite(task, url, loaded?.url)) {
-          return false;
-        }
-
-        if (new URL(url).hash) {
-          await delay(600, task.signal);
+        try {
           if (task.abort) {
             return false;
           }
+          tab = await this.chrome.tabs.create({ url, active: false });
+          if (!tab || typeof tab.id !== 'number') {
+            throw new Error('Failed to create background tab');
+          }
+
+          await this.waitForTabLoad(tab.id, task.signal);
+          if (task.abort) {
+            return false;
+          }
+
+          // A redirect can land on another site. Chrome hides tab.url for a
+          // site without access, so a missing URL also counts as off the site.
+          const loaded = await this.chrome.tabs.get(tab.id);
+          if (this.leftSite(task, url, loaded?.url)) {
+            return false;
+          }
+
+          if (new URL(url).hash) {
+            await delay(600, task.signal);
+            if (task.abort) {
+              return false;
+            }
+            const settled = await this.chrome.tabs.get(tab.id);
+            if (this.leftSite(task, url, settled?.url)) {
+              return false;
+            }
+          }
+          await this.injectReadability(task, tab.id);
+          content = await this.extractContent(tab.id);
+          if (content && this.leftSite(task, url, content.url)) {
+            return false;
+          }
+        } catch (tabError) {
+          if (task.abort || !staticFallback) {
+            throw tabError;
+          }
+          this.taskManager.sendStatus(task.taskId, {
+            debug: `Tab scrape failed for ${url}, using short static content: ${tabError.message}`,
+          });
+          content = staticFallback;
         }
-        await this.injectReadability(task, tab.id);
-        content = await this.extractContent(tab.id);
-        if (content && this.leftSite(task, url, content.url)) {
-          return false;
+
+        if (
+          !task.abort &&
+          (!content || !content.content || content.content.trim().length === 0) &&
+          staticFallback
+        ) {
+          content = staticFallback;
         }
+      }
+
+      if (task.abort) {
+        return false;
       }
 
       if (!content || !content.content || content.content.trim().length === 0) {
@@ -115,7 +151,7 @@ export class PageScraper {
         processed: saved,
         total: Math.min(
           task.settings.maxPages,
-          saved + task.queue.length + Math.max(0, task.inProgress - 1)
+          saved + task.queue.length + task.overflow.length + Math.max(0, task.inProgress - 1)
         ),
         debug: `Captured ${url}`,
       });
@@ -173,6 +209,13 @@ export class PageScraper {
       }
     }
 
+    if (task.overflow.length > 0 && !task.overflowNotified) {
+      task.overflowNotified = true;
+      this.taskManager.sendStatus(task.taskId, {
+        debug: 'Queue cap reached; buffering extra URLs in overflow',
+      });
+    }
+
     if (added > 0) {
       this.taskManager.sendStatus(task.taskId, {
         debug: `Queued ${added} additional page(s)`,
@@ -209,9 +252,18 @@ export class PageScraper {
         }
       };
 
+      const handleRemove = (removedId) => {
+        if (removedId === tabId && !completed) {
+          completed = true;
+          cleanup();
+          reject(new Error('Tab was closed before loading completed'));
+        }
+      };
+
       const cleanup = () => {
         clearTimeout(timer);
         this.chrome.tabs.onUpdated.removeListener(handleUpdate);
+        this.chrome.tabs.onRemoved?.removeListener(handleRemove);
         signal?.removeEventListener('abort', handleAbort);
       };
 
@@ -221,9 +273,13 @@ export class PageScraper {
       }
       signal?.addEventListener('abort', handleAbort, { once: true });
       this.chrome.tabs.onUpdated.addListener(handleUpdate);
+      this.chrome.tabs.onRemoved?.addListener(handleRemove);
 
       this.chrome.tabs.get(tabId, (tab) => {
         if (!completed && this.chrome.runtime.lastError) {
+          completed = true;
+          cleanup();
+          reject(new Error(this.chrome.runtime.lastError.message || 'Tab is no longer available'));
           return;
         }
         if (!completed && tab?.status === 'complete') {
@@ -249,18 +305,37 @@ export class PageScraper {
         credentials: 'include',
         redirect: 'follow',
         cache: 'no-store',
+        headers: { Accept: STATIC_ACCEPT_HEADER },
         signal,
       });
 
       if (this.leftSite(task, url, response.url)) {
+        await cancelBody(response);
+        return false;
+      }
+
+      if (typeof response.status === 'number' && response.status >= 400) {
+        await cancelBody(response);
+        if (response.status === 403 || response.status === 406) {
+          this.taskManager.sendStatus(task.taskId, {
+            debug: `Static fetch returned HTTP ${response.status} for ${url}, opening a tab`,
+          });
+          return null;
+        }
+        this.taskManager.sendStatus(task.taskId, {
+          status: `Skipping HTTP ${response.status} page`,
+          debug: `HTTP ${response.status} for ${url}`,
+        });
         return false;
       }
 
       const contentType = response.headers?.get?.('content-type') || '';
       if (!contentType.trim()) {
+        await cancelBody(response);
         return null;
       }
       if (!PAGE_CONTENT_TYPE.test(contentType)) {
+        await cancelBody(response);
         this.taskManager.sendStatus(task.taskId, {
           status: 'Skipping non-HTML resource',
           debug: `Ignored by content type: ${url}`,
@@ -268,9 +343,18 @@ export class PageScraper {
         return false;
       }
 
+      const isPlainText = PLAIN_TEXT_CONTENT_TYPE.test(contentType);
       const charset = /;\s*charset\s*=\s*["']?([^\s;"']+)/i.exec(contentType)?.[1];
       const decoded = await readCappedText(response, STATIC_TEXT_LIMIT, charset);
       html = decoded.text;
+      if (isPlainText) {
+        const trimmed = html.trim();
+        if (!trimmed) {
+          return false;
+        }
+        const finalUrl = response.url || url;
+        return { url: finalUrl, title: finalUrl, content: trimmed, links: [] };
+      }
       // No transport charset: compare the meta label with the encoding that
       // actually read the body (UTF-8, or a byte-order mark). An invalid
       // label, or a different one, needs Chrome's HTML encoding rules.
@@ -305,8 +389,12 @@ export class PageScraper {
     if (!parsed || parsed.error || typeof parsed.content !== 'string') {
       return null;
     }
-    if (parsed.content.trim().length >= STATIC_TEXT_MINIMUM) {
-      return { ...parsed, url: response.url };
+    const trimmedLength = parsed.content.trim().length;
+    if (trimmedLength >= STATIC_TEXT_MINIMUM) {
+      return { ...parsed, url: response.url || url };
+    }
+    if (trimmedLength > 0) {
+      return { ...parsed, url: response.url || url, isShortStatic: true };
     }
     return null;
   }
@@ -337,7 +425,8 @@ export class PageScraper {
 // First encoding declaration in document order. Null when the page
 // names none. A charset attribute wins over http-equiv on the same tag.
 function firstMetaCharsetLabel(html) {
-  for (const tag of html.matchAll(/<meta\b([^>]*)>/gi)) {
+  const head = html.slice(0, 16384).replace(/<!--[\s\S]*?-->/g, '');
+  for (const tag of head.matchAll(/<meta\b([^>]*)>/gi)) {
     const attrs = metaAttributes(tag[1]);
     if (attrs.has('charset')) {
       return attrs.get('charset');

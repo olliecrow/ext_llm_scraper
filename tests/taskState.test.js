@@ -98,21 +98,69 @@ describe('TaskState', () => {
     assert.equal(task.settings.delay, 60000);
   });
 
-  test('stops scheduling after twice as many attempts as the page cap', () => {
+  test('stops scheduling when attempts plus inProgress reach twice the page cap', () => {
     const task = new TaskState(1, START_URL, { maxPages: 2 });
-    task.attempts = 4;
+    task.attempts = 3;
+    task.inProgress = 1;
 
     assert.equal(task.canSchedule(), false);
     assert.equal(task.queue.length, 1);
   });
 
-  test('refuses links once the backlog cap is full', () => {
+  test('buffers links past the queue cap in overflow and promotes them as the queue drains', () => {
     const task = new TaskState(1, START_URL, { maxPages: 1 });
 
+    // Queue cap for maxPages=1 is 4 (including startingUrl), overflow cap is 16.
     assert.equal(task.addToQueue('https://example.com/a'), true);
     assert.equal(task.addToQueue('https://example.com/b'), true);
     assert.equal(task.addToQueue('https://example.com/c'), true);
-    assert.equal(task.addToQueue('https://example.com/d'), false);
+    assert.equal(task.queue.length, 4);
+
+    for (let i = 1; i <= 16; i += 1) {
+      assert.equal(task.addToQueue(`https://example.com/overflow-${i}`), true);
+    }
+    assert.equal(task.overflow.length, 16);
+    assert.equal(task.addToQueue('https://example.com/too-many'), false);
+
+    // Draining the queue promotes overflow URLs so buffered links are crawled.
+    const drained = [];
+    for (let next = task.getNextUrl(); next; next = task.getNextUrl()) {
+      drained.push(next);
+    }
+    assert.equal(drained.length, 20);
+    assert.ok(drained.includes('https://example.com/overflow-1'));
+    assert.ok(drained.includes('https://example.com/overflow-16'));
+    assert.equal(task.overflow.length, 0);
+  });
+
+  test('records saved redirected URLs in visited so they are not re-crawled', () => {
+    const task = new TaskState(1, START_URL, { maxPages: 5 });
+
+    assert.equal(
+      task.addContent('https://example.com/redirected-target/', {
+        title: 'Target',
+        textContent: 'Body',
+      }),
+      true
+    );
+    assert.equal(task.visited.has('https://example.com/redirected-target'), true);
+    assert.equal(task.addToQueue('https://example.com/redirected-target'), false);
+  });
+
+  test('isolates nextStart per task and clears overflow on stop', () => {
+    const first = new TaskState(1, START_URL, { maxPages: 1 });
+    const second = new TaskState(2, START_URL, { maxPages: 1 });
+    first.nextStart = 5000;
+
+    assert.equal(second.nextStart, 0);
+
+    for (let i = 0; i < 6; i += 1) {
+      first.addToQueue(`https://example.com/p-${i}`);
+    }
+    assert.ok(first.overflow.length > 0);
+    first.stop();
+    assert.equal(first.queue.length, 0);
+    assert.equal(first.overflow.length, 0);
   });
 
   test('canSchedule requires queue capacity and respects abort flag', () => {
