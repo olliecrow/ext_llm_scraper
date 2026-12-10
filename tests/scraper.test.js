@@ -1289,9 +1289,163 @@ describe('PageScraper', () => {
     assert.equal(depthTask.failures.get('https://example.com/not-found'), 'HTTP 404');
     assert.ok(statuses.some((s) => s.failed === 1 && s.skipped === 1));
   });
+
+  test('waitForTabLoad resolves on onUpdated loading -> complete and handles timeout and pre-aborted signal', async () => {
+    let updateListener = null;
+    chrome.tabs.onUpdated.addListener.mock.mockImplementation((fn) => {
+      updateListener = fn;
+    });
+    chrome.tabs.get.mock.mockImplementation((tabId, callback) => {
+      callback({ id: tabId, status: 'loading' });
+    });
+
+    const waitLoad = scraper.waitForTabLoad(55, task.signal);
+    assert.equal(typeof updateListener, 'function');
+    updateListener(99, { status: 'complete' });
+    updateListener(55, { status: 'loading' });
+    updateListener(55, { status: 'complete' });
+    await waitLoad;
+    assert.equal(chrome.tabs.onUpdated.removeListener.mock.callCount(), 1);
+
+    const originalTimeout = CONFIG.TIMEOUTS.TAB_LOAD;
+    CONFIG.TIMEOUTS.TAB_LOAD = 10;
+    try {
+      await assert.rejects(scraper.waitForTabLoad(56, task.signal), /Tab load timeout/);
+    } finally {
+      CONFIG.TIMEOUTS.TAB_LOAD = originalTimeout;
+    }
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await scraper.waitForTabLoad(57, aborted.signal);
+  });
+
+  test('records failure when tabs.create returns no id or extraction returns empty text', async () => {
+    chrome.tabs.create.mock.mockImplementationOnce(() => Promise.resolve({}), 0);
+    assert.equal(await scraper.scrape(task, 'https://example.com/no-id'), false);
+    assert.equal(task.failures.get('https://example.com/no-id'), 'Failed to create background tab');
+
+    task.nextStart = 0;
+    queueExecuteScript(chrome, [
+      [{ result: null }],
+      [
+        {
+          result: {
+            url: 'https://example.com/blank',
+            title: 'Blank',
+            content: '   \n\t  ',
+            links: [],
+          },
+        },
+      ],
+    ]);
+    assert.equal(await scraper.scrape(task, 'https://example.com/blank'), false);
+    assert.equal(
+      task.failures.get('https://example.com/blank'),
+      'Content extraction returned empty result'
+    );
+  });
+
+  test('falls back to a tab when offscreen parse-html rejects, returns error, or returns empty content', async () => {
+    const cases = [
+      {
+        url: 'https://example.com/parse-reject',
+        impl: () => Promise.reject(new Error('offscreen crashed')),
+      },
+      {
+        url: 'https://example.com/parse-error',
+        impl: async () => ({ error: 'DOM parse failed' }),
+      },
+      {
+        url: 'https://example.com/parse-empty',
+        impl: async () => ({ title: 'Empty', content: '   ', links: [] }),
+      },
+    ];
+
+    for (const item of cases) {
+      globalThis.fetch = mock.fn(async (url) => ({
+        url,
+        status: 200,
+        headers: { get: () => 'text/html' },
+        text: async () => '<html><body><p>Static HTML</p></body></html>',
+      }));
+      chrome.runtime.sendMessage.mock.mockImplementation(item.impl);
+      queueExecuteScript(chrome, [
+        [{ result: null }],
+        [
+          {
+            result: {
+              url: item.url,
+              title: 'Tab Fallback',
+              content: 'Rendered in tab',
+              links: [],
+            },
+          },
+        ],
+      ]);
+      task.nextStart = 0;
+
+      assert.equal(await scraper.scrape(task, item.url), true, item.url);
+      assert.equal(task.contentMap.get(item.url).textContent, 'Rendered in tab');
+    }
+    assert.equal(chrome.tabs.create.mock.callCount(), 3);
+  });
+
+  test('skips enqueueDiscoveredLinks when crawlMode is false and handles empty streamed bodies', async () => {
+    const singleTask = new TaskState(20, 'https://example.com', { crawlMode: false });
+    scraper.enqueueDiscoveredLinks(singleTask, ['https://example.com/ignored']);
+    assert.equal(singleTask.queue.length, 1);
+
+    globalThis.fetch = mock.fn(async (url) => ({
+      url,
+      status: 200,
+      headers: { get: () => 'text/html' },
+      body: {
+        getReader: () => ({
+          read: async () => ({ done: true, value: undefined }),
+          cancel: async () => undefined,
+        }),
+      },
+    }));
+    chrome.runtime.sendMessage.mock.mockImplementation(async () => ({
+      title: 'Empty',
+      content: '',
+      links: [],
+    }));
+    queueExecuteScript(chrome, [
+      [{ result: null }],
+      [
+        {
+          result: {
+            url: 'https://example.com/empty-stream',
+            title: 'Fallback',
+            content: 'Stream fallback content',
+            links: [],
+          },
+        },
+      ],
+    ]);
+
+    assert.equal(await scraper.scrape(task, 'https://example.com/empty-stream'), true);
+  });
 });
 
 describe('extractPageContent', () => {
+  test('falls back to DOM extraction when Readability.parse throws', () => {
+    withDom('<main><p>Recovered fallback content</p></main>', () => {
+      window.Readability = class {
+        parse() {
+          throw new Error('Readability exploded');
+        }
+      };
+
+      const result = extractPageContent();
+
+      assert.equal(result.title, 'Original title');
+      assert.ok(result.content.includes('Recovered fallback content'));
+    });
+  });
+
   test('uses Readability when it returns useful text', () => {
     withDom(
       `

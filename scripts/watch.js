@@ -8,33 +8,45 @@ import { build } from './build.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const SRC_DIR = path.join(__dirname, '..', 'src');
-const DEBOUNCE_DELAY = 1000; // 1 second debounce
+const ROOT_DIR = path.join(__dirname, '..');
+const SRC_DIR = path.join(ROOT_DIR, 'src');
+const DEBOUNCE_DELAY = 250;
 
 let debounceTimer = null;
 let isBuilding = false;
+let pendingRebuild = false;
 
-console.log('🔍 Watching for changes in src/ directory...');
-console.log('Press Ctrl+C to stop\n');
+console.log('Watching src/ and manifest.json for changes...');
+console.log('Press Ctrl+C to stop.');
+
+function scheduleRebuild(eventType, label) {
+  console.log(`Change detected (${eventType}): ${label}`);
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(rebuild, DEBOUNCE_DELAY);
+}
 
 async function rebuild() {
   if (isBuilding) {
-    console.log('⏳ Build already in progress, skipping...');
+    pendingRebuild = true;
     return;
   }
 
   isBuilding = true;
-  console.log('🔨 Rebuilding extension...');
+  console.log('Rebuilding extension...');
 
   try {
     const startTime = Date.now();
     build();
     const duration = ((Date.now() - startTime) / 1000).toFixed(2);
-    console.log(`✅ Build completed in ${duration}s\n`);
+    console.log(`Rebuild completed in ${duration}s.`);
   } catch (error) {
-    console.error('❌ Build failed:', error.message);
+    console.error(`Build failed: ${error.message}`);
   } finally {
     isBuilding = false;
+    if (pendingRebuild) {
+      pendingRebuild = false;
+      setImmediate(rebuild);
+    }
   }
 }
 
@@ -44,7 +56,6 @@ function watchDirectory(dir) {
       return;
     }
 
-    // Ignore certain files
     if (
       filename.includes('.test.js') ||
       filename.includes('.spec.js') ||
@@ -54,31 +65,24 @@ function watchDirectory(dir) {
       return;
     }
 
-    console.log(`📝 ${eventType}: ${filename}`);
-
-    // Debounce rebuilds to avoid multiple rapid builds
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(rebuild, DEBOUNCE_DELAY);
+    scheduleRebuild(eventType, path.join('src', filename));
   });
 }
 
-// Watch the src directory
 watchDirectory(SRC_DIR);
 
-// Also watch manifest.json
-fs.watch(path.join(__dirname, '..', 'manifest.json'), (eventType) => {
-  console.log(`📝 ${eventType}: manifest.json`);
+// Watch the repository root so atomic saves that replace manifest.json keep firing events.
+fs.watch(ROOT_DIR, (eventType, filename) => {
+  if (filename === 'manifest.json') {
+    scheduleRebuild(eventType, 'manifest.json');
+  }
+});
+
+function stopWatcher() {
   clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(rebuild, DEBOUNCE_DELAY);
-});
-
-// Handle graceful shutdown
-process.on('SIGINT', () => {
-  console.log('\n👋 Stopping file watcher...');
+  console.log('\nStopping file watcher.');
   process.exit(0);
-});
+}
 
-process.on('SIGTERM', () => {
-  console.log('\n👋 Stopping file watcher...');
-  process.exit(0);
-});
+process.on('SIGINT', stopWatcher);
+process.on('SIGTERM', stopWatcher);

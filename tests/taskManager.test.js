@@ -101,5 +101,22 @@ describe('TaskManager', () => {
     manager.clearTabHistory(25);
     assert.equal(manager.getSummary(25), null);
     assert.equal(manager.getLastMarkdown(25), null);
+
+    manager.recordSummary('not-a-number', { status: 'Ignored' }, '# Ignored');
+    assert.equal(manager.getSummary('not-a-number'), null);
+  });
+
+  test('removes subscriber set when the only subscriber port throws on sendStatus', () => {
+    const manager = new TaskManager();
+    const brokenPort = {
+      postMessage: mock.fn(() => {
+        throw new Error('Port disconnected');
+      }),
+    };
+
+    manager.subscribe(99, brokenPort);
+    assert.equal(manager.subscribers.has(99), true);
+    manager.sendStatus(99, { status: 'Ping' });
+    assert.equal(manager.subscribers.has(99), false);
   });
 });

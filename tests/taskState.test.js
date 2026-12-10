@@ -227,6 +227,13 @@ describe('TaskState', () => {
     assert.equal(crawl.logs[49], 'log-60');
 
     crawl.addContent('https://example.com/saved', { title: 'Saved', textContent: 'x' });
+    assert.equal(
+      crawl.addContent('https://example.com/saved', { title: 'Duplicate', textContent: 'y' }),
+      false
+    );
+    assert.equal(crawl.addContent('', { title: 'Empty', textContent: 'z' }), false);
+    assert.equal(crawl.addToQueue(''), false);
+    assert.equal(crawl.addToQueue(null), false);
     crawl.inProgress = 1;
     assert.equal(crawl.estimatedTotal(1), 2);
     assert.equal(crawl.estimatedTotal(0), 2);

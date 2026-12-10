@@ -34,6 +34,10 @@ describe('URL Normalization', () => {
     );
     assert.equal(normalizeUrl('https://example.com/p?b=2&a=1'), 'https://example.com/p?a=1&b=2');
     assert.equal(
+      normalizeUrl('https://example.com/p?a=2&a=1&a=1&b=3&a=0'),
+      'https://example.com/p?a=0&a=1&a=1&a=2&b=3'
+    );
+    assert.equal(
       normalizeUrl('https://example.com/p?FbClId=abc&id=9'),
       'https://example.com/p?id=9'
     );
@@ -107,6 +111,8 @@ describe('same site', () => {
     assert.equal(isSameSite('https://example.com/a', 'ftp://example.com/b'), false);
     assert.equal(isSameSite('ws://example.com:80/a', 'http://example.com/a'), false);
     assert.equal(isSameSite('javascript:alert(1)', 'https://example.com/'), false);
+    assert.equal(isSameSite('chrome://extensions', 'chrome://extensions'), false);
+    assert.equal(isSameSite('mailto:user@example.com', 'https://example.com/'), false);
   });
 });
 
@@ -219,15 +225,29 @@ describe('File Extension Filtering', () => {
       true
     );
   });
+  test('falls back to string suffix matching for invalid URLs', () => {
+    assert.equal(hasExcludedExtension('not a valid url/report.pdf', excludedExtensions), true);
+    assert.equal(hasExcludedExtension('not a valid url/page', excludedExtensions), false);
+  });
 });
 
 describe('SPA hash routes', () => {
-  test('keeps hash routes but removes normal anchors', () => {
+  test('keeps hash routes, multi-segment routes, and key-value hashes while removing normal anchors', () => {
     assert.equal(
       normalizeUrl('https://example.com/#/docs?tab=1'),
       'https://example.com/#/docs?tab=1'
     );
+    assert.equal(
+      normalizeUrl('https://example.com/#@team/roadmap'),
+      'https://example.com/#@team/roadmap'
+    );
+    assert.equal(
+      normalizeUrl('https://example.com/#v1.2/guide/intro'),
+      'https://example.com/#v1.2/guide/intro'
+    );
+    assert.equal(normalizeUrl('https://example.com/#view=2'), 'https://example.com/#view=2');
     assert.equal(normalizeUrl('https://example.com/page#section'), 'https://example.com/page');
+    assert.equal(normalizeUrl('https://example.com/page#'), 'https://example.com/page');
   });
 });
 

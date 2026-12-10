@@ -640,6 +640,151 @@ describe('background controller', () => {
     );
   });
 
+  test('subscribes popup ports on connect and unsubscribes on disconnect', () => {
+    const taskManager = new TaskManager();
+    installBackground(chrome, {
+      taskManager,
+      scraper: { scrape: async () => false },
+    });
+    const onConnect = lastCallArg(chrome.runtime.onConnect.addListener);
+
+    let onMessage;
+    let onDisconnect;
+    const posted = [];
+    const port = {
+      name: 'popup',
+      sender: { id: chrome.runtime.id },
+      postMessage: (data) => posted.push(data),
+      onMessage: {
+        addListener: (fn) => {
+          onMessage = fn;
+        },
+      },
+      onDisconnect: {
+        addListener: (fn) => {
+          onDisconnect = fn;
+        },
+      },
+    };
+
+    onConnect(port);
+    onMessage({ action: 'subscribe', tabId: 42 });
+    taskManager.sendStatus(42, { status: 'Scraping' });
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].status, 'Scraping');
+
+    onDisconnect();
+    taskManager.sendStatus(42, { status: 'After disconnect' });
+    assert.equal(posted.length, 1);
+    assert.equal(taskManager.subscribers.has(42), false);
+  });
+
+  test('catches unexpected scraper throws and continues to finish the task', async () => {
+    const taskManager = new TaskManager();
+    const statuses = [];
+    const originalSend = taskManager.sendStatus.bind(taskManager);
+    taskManager.sendStatus = (taskId, data) => {
+      statuses.push(data);
+      originalSend(taskId, data);
+    };
+    installBackground(chrome, {
+      taskManager,
+      scraper: {
+        async scrape() {
+          throw new Error('Unexpected scrape crash');
+        },
+      },
+    });
+    const listener = lastCallArg(chrome.runtime.onMessage.addListener);
+    dispatch(listener, {
+      action: 'start',
+      tabId: 43,
+      startingUrl: 'https://example.com/crash',
+      settings: { maxPages: 1, concurrency: 1, crawlMode: false },
+    });
+
+    await waitFor(() => taskManager.getTask(43) === null);
+    assert.equal(
+      includesPartial(statuses, { status: 'Scraping error', debug: 'Unexpected scrape crash' }),
+      true
+    );
+    assert.equal(includesPartial(statuses, { done: true, status: 'No pages saved' }), true);
+  });
+
+  test('rejects non-blob URLs returned by create-download-url', async () => {
+    chrome.runtime.sendMessage.mock.mockImplementation(async (message) => {
+      messages.push(message);
+      if (message.action === 'create-download-url') {
+        return { url: 'https://evil.example/file.md' };
+      }
+      return handleOffscreenMessage(message, { id: chrome.runtime.id }, chrome.runtime.id, urlApi);
+    });
+    const taskManager = new TaskManager();
+    const statuses = [];
+    taskManager.sendStatus = (_taskId, data) => {
+      statuses.push(data);
+    };
+    installBackground(chrome, {
+      taskManager,
+      scraper: {
+        async scrape(task, url) {
+          task.addContent(url, { title: 'NonBlob', textContent: 'content' });
+          return true;
+        },
+      },
+    });
+    const listener = lastCallArg(chrome.runtime.onMessage.addListener);
+    dispatch(listener, {
+      action: 'start',
+      tabId: 44,
+      startingUrl: 'https://example.com/non-blob',
+      settings: { maxPages: 1, concurrency: 1, crawlMode: false },
+    });
+
+    await waitFor(() => statuses.some((data) => data.done));
+    assert.equal(
+      includesPartial(statuses, {
+        done: true,
+        status: 'Scraping finished, but the download failed',
+        debug: 'Download URL was not created',
+      }),
+      true
+    );
+    assert.equal(downloads.length, 0);
+    assert.equal(
+      messages.some((message) => message.action === 'discard-download'),
+      true
+    );
+  });
+
+  test('reports Task failed if processTask rejects unexpectedly', async () => {
+    const taskManager = new TaskManager();
+    const statuses = [];
+    taskManager.sendStatus = (_taskId, data) => {
+      statuses.push(data);
+    };
+    taskManager.removeTask = () => {
+      throw new Error('Fatal cleanup failure');
+    };
+    installBackground(chrome, {
+      taskManager,
+      scraper: { scrape: async () => false },
+    });
+    const listener = lastCallArg(chrome.runtime.onMessage.addListener);
+    dispatch(listener, {
+      action: 'start',
+      tabId: 45,
+      startingUrl: 'https://example.com/fatal',
+      settings: { maxPages: 1, concurrency: 1, crawlMode: false },
+    });
+
+    await waitFor(() => statuses.some((data) => data.status === 'Task failed'));
+    assert.equal(
+      includesPartial(statuses, { status: 'Task failed', debug: 'Fatal cleanup failure' }),
+      true
+    );
+  });
+
   test('registers listeners when the service worker loads', async () => {
     const workerChrome = createChromeMock();
     globalThis.chrome = workerChrome;

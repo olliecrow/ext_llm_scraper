@@ -641,4 +641,100 @@ describe('popup controls', () => {
     });
     assert.equal(document.getElementById('startButton').disabled, false);
   });
+
+  test('clears #debugLog and internal log buffer when clearLogButton is clicked', async () => {
+    sendMessageResponse(chromeApi, { success: true });
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+
+    const port = chromeApi.runtime.connect.mock.calls.at(-1).result;
+    const onMessage = port.onMessage.addListener.mock.calls[0].arguments[0];
+    onMessage({ debug: 'First entry' });
+    assert.ok(document.getElementById('debugLog').textContent.includes('First entry'));
+
+    document.getElementById('clearLogButton').click();
+    assert.equal(document.getElementById('debugLog').textContent, '');
+
+    onMessage({ debug: 'Second entry' });
+    assert.equal(document.getElementById('debugLog').textContent, 'Second entry\n');
+  });
+
+  test('logs fallback message when runtime.connect throws', async () => {
+    chromeApi.runtime.connect.mock.mockImplementation(() => {
+      throw new Error('Extension context invalidated');
+    });
+    sendMessageResponse(chromeApi, { success: true });
+
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+
+    assert.ok(
+      document
+        .getElementById('debugLog')
+        .textContent.includes('Real-time status updates unavailable - background connection failed')
+    );
+  });
+
+  test('handles Start and Stop clicks before activeTab loads and logs tabs.query rejection', async () => {
+    chromeApi.tabs.query.mock.mockImplementation(() => new Promise(() => undefined));
+    const dom = new JSDOM(`<!doctype html><body>${POPUP_HTML}</body>`, {
+      url: 'https://example.com/',
+    });
+    initPopup(dom.window.document, chromeApi);
+    const { document } = dom.window;
+
+    document.getElementById('startButton').click();
+    assert.equal(document.getElementById('status').textContent, 'Open a normal web page first');
+    assert.ok(document.getElementById('debugLog').textContent.includes('Error: No active tab'));
+
+    document.getElementById('stopButton').disabled = false;
+    document.getElementById('stopButton').click();
+    assert.equal(document.getElementById('status').textContent, 'Error: No active tab found');
+
+    const failChrome = createChromeMock();
+    failChrome.tabs.query.mock.mockImplementation(() =>
+      Promise.reject(new Error('Tabs API error'))
+    );
+    const failDom = await loadPopup(failChrome);
+    assert.ok(
+      failDom.window.document
+        .getElementById('debugLog')
+        .textContent.includes('Error subscribing to updates: Tabs API error')
+    );
+  });
+
+  test('reports error cleanly when Clipboard API is unavailable', async () => {
+    chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
+      if (message?.action === 'status') {
+        callback({
+          success: true,
+          running: false,
+          status: 'Scraping complete page.md',
+          processed: 1,
+          total: 1,
+          hasMarkdown: true,
+        });
+        return undefined;
+      }
+      if (message?.action === 'get-last-markdown') {
+        callback({ success: true, markdown: '# Heading' });
+        return undefined;
+      }
+      callback({ success: true });
+      return undefined;
+    });
+
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+    Object.defineProperty(dom.window.navigator, 'clipboard', {
+      value: undefined,
+      configurable: true,
+    });
+
+    document.getElementById('copyButton').click();
+    await flushPopupClick();
+
+    assert.equal(document.getElementById('status').textContent, 'Clipboard access is unavailable');
+    assert.ok(document.getElementById('status').classList.contains('status-error'));
+  });
 });
