@@ -9,6 +9,9 @@ function inferStatusTone(text) {
   if (!lower || lower === 'ready') {
     return '';
   }
+  if (lower.startsWith('scraping complete') || lower.includes('copied to clipboard')) {
+    return 'success';
+  }
   if (lower.includes('error') || lower.includes('failed') || lower.includes('unavailable')) {
     return 'error';
   }
@@ -41,8 +44,10 @@ export function initPopup(doc, chromeApi) {
   let port = null;
   let starting = false;
   let isRunning = false;
+  let statusEpoch = 0;
   let copying = false;
   let copyResetTimer = null;
+  let copyRestoreStatus = null;
   const logLines = [];
 
   function clearCopyResetTimer() {
@@ -52,8 +57,11 @@ export function initPopup(doc, chromeApi) {
     }
   }
 
-  function setStatus(text, tone = inferStatusTone(text)) {
+  function setStatus(text, tone = inferStatusTone(text), { keepCopyRestore = false } = {}) {
     clearCopyResetTimer();
+    if (!keepCopyRestore) {
+      copyRestoreStatus = null;
+    }
     const statusEl = doc.getElementById('status');
     statusEl.textContent = text;
     if (statusEl.classList) {
@@ -187,7 +195,11 @@ export function initPopup(doc, chromeApi) {
     if (!activeTab || !isValidUrl(activeTab.url)) {
       return;
     }
+    const epoch = statusEpoch;
     chromeApi.runtime.sendMessage({ action: 'status', tabId: activeTab.id }, (response) => {
+      if (epoch !== statusEpoch || starting) {
+        return;
+      }
       if (chromeApi.runtime.lastError) {
         const error = chromeApi.runtime.lastError.message || 'Background connection failed';
         starting = false;
@@ -200,6 +212,60 @@ export function initPopup(doc, chromeApi) {
       }
       applyStatusSnapshot(response, { restoreLogs });
     });
+  }
+
+  function connectPort() {
+    try {
+      port = chromeApi.runtime.connect({ name: 'popup' });
+    } catch (error) {
+      console.warn('Error connecting to background script:', error.message);
+      port = null;
+    }
+
+    if (!port || !port.onMessage) {
+      addDebugLog('Real-time status updates unavailable - background connection failed');
+      return;
+    }
+
+    const currentPort = port;
+    currentPort.onMessage.addListener((msg) => {
+      if (msg.status) {
+        setStatus(msg.status);
+      }
+      if ((msg.processed !== undefined && msg.total !== undefined) || msg.failed !== undefined) {
+        updateProgress(msg);
+      }
+      if (msg.debug) {
+        addDebugLog(msg.debug);
+      }
+      if (msg.done) {
+        setRunning(false);
+        applyCopyAvailability({
+          running: false,
+          hasMarkdown: Boolean(msg.hasMarkdown),
+          processed: msg.processed,
+        });
+      }
+    });
+
+    if (currentPort.onDisconnect?.addListener) {
+      currentPort.onDisconnect.addListener(() => {
+        if (port === currentPort) {
+          port = null;
+        }
+        starting = false;
+        addDebugLog('Background connection closed; refreshing status...');
+        if (activeTab && isValidUrl(activeTab.url)) {
+          refreshStatus({ restoreLogs: false });
+        } else {
+          setRunning(false);
+        }
+      });
+    }
+
+    if (activeTab && isValidUrl(activeTab.url)) {
+      currentPort.postMessage({ action: 'subscribe', tabId: activeTab.id });
+    }
   }
 
   function applyPage(tab) {
@@ -227,12 +293,7 @@ export function initPopup(doc, chromeApi) {
   updateCrawlUi();
   updateCopyButton(false, 'No Markdown output available to copy');
 
-  try {
-    port = chromeApi.runtime.connect({ name: 'popup' });
-  } catch (error) {
-    console.warn('Error connecting to background script:', error.message);
-    port = null;
-  }
+  connectPort();
 
   doc.getElementById('startButton').addEventListener('click', () => {
     if (starting || isRunning) {
@@ -244,6 +305,7 @@ export function initPopup(doc, chromeApi) {
       return;
     }
 
+    statusEpoch += 1;
     starting = true;
     doc.getElementById('startButton').disabled = true;
 
@@ -259,6 +321,10 @@ export function initPopup(doc, chromeApi) {
         addDebugLog('Site access was not granted');
         setStatus('Site access was not granted', 'warning');
         return;
+      }
+
+      if (!port) {
+        connectPort();
       }
 
       chromeApi.runtime.sendMessage(
@@ -279,10 +345,14 @@ export function initPopup(doc, chromeApi) {
             addDebugLog('User pressed Start. Task started...');
             return;
           }
-          setRunning(false);
           const error = response?.error || 'Unknown background error';
           addDebugLog(`Error starting task: ${error}`);
           setStatus(`Error starting task: ${error}`, 'error');
+          if (error === 'A task already exists for this tab') {
+            refreshStatus({ restoreLogs: false });
+            return;
+          }
+          setRunning(false);
         }
       );
     });
@@ -311,6 +381,7 @@ export function initPopup(doc, chromeApi) {
         setRunning(false);
         setStatus('Ready');
         addDebugLog('Task is no longer running.');
+        refreshStatus({ restoreLogs: false });
         return;
       }
       addDebugLog(`Error stopping task: ${error}`);
@@ -357,13 +428,18 @@ export function initPopup(doc, chromeApi) {
             .then(() => clipboard.writeText(response.markdown))
             .then(() => {
               const statusEl = doc.getElementById('status');
-              const previousStatus = statusEl.textContent;
-              setStatus('Copied to clipboard', 'success');
+              if (copyRestoreStatus === null) {
+                copyRestoreStatus = statusEl.textContent;
+              }
+              const restoreStatus = copyRestoreStatus;
+              setStatus('Copied to clipboard', 'success', { keepCopyRestore: true });
               addDebugLog('Copied Markdown to clipboard.');
               copyResetTimer = setTimeout(() => {
                 copyResetTimer = null;
-                if (statusEl.textContent === 'Copied to clipboard') {
-                  setStatus(previousStatus);
+                const targetStatus = copyRestoreStatus ?? restoreStatus;
+                copyRestoreStatus = null;
+                if (statusEl.textContent === 'Copied to clipboard' && targetStatus !== null) {
+                  setStatus(targetStatus);
                 }
               }, COPY_FEEDBACK_MS);
               if (typeof copyResetTimer?.unref === 'function') {
@@ -391,42 +467,6 @@ export function initPopup(doc, chromeApi) {
     .catch((error) => {
       addDebugLog(`Error subscribing to updates: ${error.message}`);
     });
-
-  if (port && port.onMessage) {
-    port.onMessage.addListener((msg) => {
-      if (msg.status) {
-        setStatus(msg.status);
-      }
-      if ((msg.processed !== undefined && msg.total !== undefined) || msg.failed !== undefined) {
-        updateProgress(msg);
-      }
-      if (msg.debug) {
-        addDebugLog(msg.debug);
-      }
-      if (msg.done) {
-        setRunning(false);
-        applyCopyAvailability({
-          running: false,
-          hasMarkdown: Boolean(msg.hasMarkdown),
-          processed: msg.processed,
-        });
-      }
-    });
-    if (port.onDisconnect?.addListener) {
-      port.onDisconnect.addListener(() => {
-        port = null;
-        starting = false;
-        addDebugLog('Background connection closed; refreshing status...');
-        if (activeTab && isValidUrl(activeTab.url)) {
-          refreshStatus({ restoreLogs: false });
-        } else {
-          setRunning(false);
-        }
-      });
-    }
-  } else {
-    addDebugLog('Real-time status updates unavailable - background connection failed');
-  }
 }
 
 if (typeof document !== 'undefined' && document.getElementById('startButton')) {

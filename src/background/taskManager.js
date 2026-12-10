@@ -28,7 +28,6 @@ export class TaskManager {
 
   removeTask(taskId) {
     this.tasks.delete(taskId);
-    this.subscribers.delete(taskId);
   }
 
   recordSummary(tabId, summary, markdown = null) {

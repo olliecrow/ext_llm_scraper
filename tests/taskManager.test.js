@@ -55,7 +55,7 @@ describe('TaskManager', () => {
     assert.equal(otherPort.postMessage.mock.callCount(), 1);
   });
 
-  test('removeTask clears the task and its subscribers', () => {
+  test('removeTask clears the task while keeping active subscribers until unsubscribe', () => {
     const manager = new TaskManager();
     const port = { postMessage: mock.fn() };
     manager.createTask(1, 'https://example.com', {});
@@ -64,6 +64,11 @@ describe('TaskManager', () => {
     manager.removeTask(1);
 
     assert.equal(manager.getTask(1), null);
+    assert.equal(manager.subscribers.has(1), true);
+    manager.sendStatus(1, { status: 'Run 2 update' });
+    assert.equal(port.postMessage.mock.callCount(), 1);
+
+    manager.unsubscribe(port);
     assert.equal(manager.subscribers.has(1), false);
   });
 

@@ -757,13 +757,17 @@ describe('background controller', () => {
     );
   });
 
-  test('reports Task failed if processTask rejects unexpectedly', async () => {
+  test('reports Task failed with done: true and failure summary if processTask rejects unexpectedly', async () => {
     const taskManager = new TaskManager();
     const statuses = [];
-    taskManager.sendStatus = (_taskId, data) => {
+    const originalSend = taskManager.sendStatus.bind(taskManager);
+    taskManager.sendStatus = (taskId, data) => {
       statuses.push(data);
+      originalSend(taskId, data);
     };
-    taskManager.removeTask = () => {
+    const originalRemove = taskManager.removeTask.bind(taskManager);
+    taskManager.removeTask = (taskId) => {
+      originalRemove(taskId);
       throw new Error('Fatal cleanup failure');
     };
     installBackground(chrome, {
@@ -780,9 +784,91 @@ describe('background controller', () => {
 
     await waitFor(() => statuses.some((data) => data.status === 'Task failed'));
     assert.equal(
-      includesPartial(statuses, { status: 'Task failed', debug: 'Fatal cleanup failure' }),
+      includesPartial(statuses, {
+        done: true,
+        status: 'Task failed',
+        debug: 'Fatal cleanup failure',
+        processed: 0,
+        total: 0,
+        failed: 0,
+        skipped: 0,
+        hasMarkdown: false,
+      }),
       true
     );
+
+    const statusReply = dispatch(listener, { action: 'status', tabId: 45 });
+    assert.partialDeepStrictEqual(statusReply, {
+      success: true,
+      running: false,
+      stopping: false,
+      status: 'Task failed',
+      processed: 0,
+      total: 0,
+      failed: 0,
+      skipped: 0,
+      hasMarkdown: false,
+    });
+    assert.ok(statusReply.logs.includes('Fatal cleanup failure'));
+  });
+
+  test('keeps port subscriptions across consecutive runs on the same tab', async () => {
+    const taskManager = new TaskManager();
+    let runCount = 0;
+    installBackground(chrome, {
+      taskManager,
+      scraper: {
+        async scrape(task, url) {
+          runCount += 1;
+          task.addContent(url, { title: `Run ${runCount}`, textContent: `body ${runCount}` });
+          taskManager.sendStatus(task.taskId, {
+            status: `Scraped run ${runCount}`,
+            processed: 1,
+            total: 1,
+            failed: 0,
+          });
+          return true;
+        },
+      },
+    });
+    const listener = lastCallArg(chrome.runtime.onMessage.addListener);
+    const onConnect = lastCallArg(chrome.runtime.onConnect.addListener);
+
+    let onMessage;
+    const posted = [];
+    onConnect({
+      name: 'popup',
+      sender: { id: chrome.runtime.id },
+      postMessage: (data) => posted.push(data),
+      onMessage: {
+        addListener: (fn) => {
+          onMessage = fn;
+        },
+      },
+      onDisconnect: { addListener: () => undefined },
+    });
+    onMessage({ action: 'subscribe', tabId: 46 });
+
+    dispatch(listener, {
+      action: 'start',
+      tabId: 46,
+      startingUrl: 'https://example.com/run1',
+      settings: { maxPages: 1, concurrency: 1, crawlMode: false },
+    });
+    await waitFor(() => posted.some((data) => data.done));
+    const run1Count = posted.length;
+
+    dispatch(listener, {
+      action: 'start',
+      tabId: 46,
+      startingUrl: 'https://example.com/run2',
+      settings: { maxPages: 1, concurrency: 1, crawlMode: false },
+    });
+    await waitFor(() => posted.slice(run1Count).some((data) => data.done));
+
+    const run2Messages = posted.slice(run1Count);
+    assert.equal(includesPartial(run2Messages, { status: 'Scraped run 2', processed: 1 }), true);
+    assert.equal(includesPartial(run2Messages, { done: true, processed: 1, total: 1 }), true);
   });
 
   test('registers listeners when the service worker loads', async () => {

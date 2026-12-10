@@ -226,9 +226,30 @@ export function installBackground(chromeApi, services = {}) {
         const task = taskManager.createTask(tabId, startingUrl, settings ?? {});
         taskManager.sendStatus(tabId, { status: 'Starting scraping task...' });
         processTask(task).catch((error) => {
+          const processed = task.contentMap.size;
+          const failed = task.failures.size;
+          const skipped = task.skippedCount;
+          taskManager.recordSummary(
+            tabId,
+            {
+              status: 'Task failed',
+              processed,
+              total: processed,
+              failed,
+              skipped,
+              logs: [...task.logs, error.message],
+            },
+            null
+          );
           taskManager.sendStatus(tabId, {
+            done: true,
             status: 'Task failed',
             debug: error.message,
+            processed,
+            total: processed,
+            failed,
+            skipped,
+            hasMarkdown: false,
           });
         });
         sendResponse({ success: true });

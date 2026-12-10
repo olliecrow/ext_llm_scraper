@@ -737,4 +737,190 @@ describe('popup controls', () => {
     assert.equal(document.getElementById('status').textContent, 'Clipboard access is unavailable');
     assert.ok(document.getElementById('status').classList.contains('status-error'));
   });
+
+  test('ignores stale in-flight status during permissions.request and refreshes when task already exists', async () => {
+    let finishInitialStatus;
+    let finishPermission;
+    let statusCalls = 0;
+
+    chromeApi.permissions.request.mock.mockImplementation((_permissions, callback) => {
+      finishPermission = () => callback(true);
+    });
+    chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
+      if (message?.action === 'status') {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          finishInitialStatus = () =>
+            callback({ success: true, running: false, status: 'Ready', processed: 0, total: 0 });
+          return undefined;
+        }
+        callback({
+          success: true,
+          running: true,
+          status: 'Scraping',
+          processed: 2,
+          total: 5,
+          failed: 0,
+          hasMarkdown: false,
+        });
+        return undefined;
+      }
+      if (message?.action === 'start') {
+        callback({ success: false, error: 'A task already exists for this tab' });
+        return undefined;
+      }
+      callback({ success: true });
+      return undefined;
+    });
+
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+    const startButton = document.getElementById('startButton');
+    const stopButton = document.getElementById('stopButton');
+
+    assert.equal(typeof finishInitialStatus, 'function');
+    startButton.click();
+    assert.equal(startButton.disabled, true);
+
+    // Late idle status response arrives while permission dialog is still open.
+    finishInitialStatus();
+    assert.equal(startButton.disabled, true);
+    startButton.dispatchEvent(new dom.window.MouseEvent('click'));
+    assert.equal(chromeApi.permissions.request.mock.calls.length, 1);
+
+    // Permission granted -> background reports a task already exists -> popup refreshes running state.
+    finishPermission();
+    await flushPopupClick();
+
+    assert.equal(statusCalls, 2);
+    assert.equal(startButton.disabled, true);
+    assert.equal(stopButton.disabled, false);
+    assert.equal(document.getElementById('status').textContent, 'Scraping');
+    assert.equal(document.getElementById('processed').textContent, '2');
+  });
+
+  test('reconnects port on Start after port.onDisconnect and receives live updates and done', async () => {
+    sendMessageResponse(chromeApi, { success: true });
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+
+    const firstPort = chromeApi.runtime.connect.mock.calls.at(-1).result;
+    const onDisconnect = firstPort.onDisconnect.addListener.mock.calls[0].arguments[0];
+    onDisconnect();
+    await flushPopupClick();
+
+    const connectCountBeforeStart = chromeApi.runtime.connect.mock.calls.length;
+    document.getElementById('startButton').click();
+    await flushPopupClick();
+
+    assert.equal(chromeApi.runtime.connect.mock.calls.length, connectCountBeforeStart + 1);
+    const reconnectedPort = chromeApi.runtime.connect.mock.calls.at(-1).result;
+    assert.equal(
+      reconnectedPort.postMessage.mock.calls.some(
+        (call) => call.arguments[0]?.action === 'subscribe' && call.arguments[0]?.tabId === 1
+      ),
+      true
+    );
+
+    const onMessage = reconnectedPort.onMessage.addListener.mock.calls[0].arguments[0];
+    onMessage({ status: 'Scraped 1 page(s)', processed: 1, total: 2, failed: 0 });
+    assert.equal(document.getElementById('status').textContent, 'Scraped 1 page(s)');
+    assert.equal(document.getElementById('processed').textContent, '1');
+
+    onMessage({
+      done: true,
+      status: 'Scraping complete reconnected.md',
+      processed: 2,
+      total: 2,
+      failed: 0,
+      hasMarkdown: true,
+    });
+    assert.equal(document.getElementById('startButton').disabled, false);
+    assert.equal(document.getElementById('stopButton').disabled, true);
+    assert.equal(document.getElementById('copyButton').disabled, false);
+  });
+
+  test('styles Scraping complete with domain containing error as status-success', async () => {
+    chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
+      if (message?.action === 'status') {
+        callback({
+          success: true,
+          running: false,
+          status: 'Scraping complete errors.example.com_2026.md',
+          processed: 1,
+          total: 1,
+          failed: 0,
+          hasMarkdown: true,
+        });
+        return undefined;
+      }
+      callback({ success: true });
+      return undefined;
+    });
+
+    const dom = await loadPopup(chromeApi);
+    const statusEl = dom.window.document.getElementById('status');
+
+    assert.equal(statusEl.textContent, 'Scraping complete errors.example.com_2026.md');
+    assert.equal(statusEl.classList.contains('status-success'), true);
+    assert.equal(statusEl.classList.contains('status-error'), false);
+  });
+
+  test('restores original status cleanly after rapid double-click on Copy Markdown', async (t) => {
+    chromeApi.runtime.sendMessage.mock.mockImplementation((message, callback) => {
+      if (message?.action === 'status') {
+        callback({
+          success: true,
+          running: false,
+          status: 'Scraping complete page.md',
+          processed: 1,
+          total: 1,
+          failed: 0,
+          hasMarkdown: true,
+        });
+        return undefined;
+      }
+      if (message?.action === 'get-last-markdown') {
+        callback({ success: true, markdown: '# Title\n\nBody' });
+        return undefined;
+      }
+      callback({ success: true });
+      return undefined;
+    });
+
+    const dom = await loadPopup(chromeApi);
+    const { document } = dom.window;
+    dom.window.navigator.clipboard = {
+      writeText: async () => undefined,
+    };
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      document.getElementById('copyButton').click();
+      await flushMicrotasks();
+      assert.equal(document.getElementById('status').textContent, 'Copied to clipboard');
+
+      t.mock.timers.tick(500);
+      document.getElementById('copyButton').click();
+      await flushMicrotasks();
+      assert.equal(document.getElementById('status').textContent, 'Copied to clipboard');
+
+      // Advancing past the first timer's original 2000ms mark still shows Copied to clipboard.
+      t.mock.timers.tick(1600);
+      assert.equal(document.getElementById('status').textContent, 'Copied to clipboard');
+
+      // Advancing past the second timer's 2000ms window restores the original status cleanly.
+      t.mock.timers.tick(500);
+      assert.equal(document.getElementById('status').textContent, 'Scraping complete page.md');
+      assert.equal(document.getElementById('status').classList.contains('status-success'), true);
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
 });
