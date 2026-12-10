@@ -65,6 +65,10 @@ token fail $(token_line)
 placeholders pass $(home_path user)/project and $(mac_path YOU)/code and $(win_path USERNAME)
 CASES
 expect fail "text token without ripgrep" env PATH=/usr/bin:/bin bash "$checker" "${tmp_dir}/token.txt"
+eq_file="$(fixture "var=1" "cd $(home_path private-example)/project")"
+expect fail "text filename with equals" bash "$checker" --context=selftest "$eq_file"
+eq_clean="$(fixture "clean=1" "clean text")"
+expect pass "text clean filename with equals" bash "$checker" --context=selftest "$eq_clean"
 if bash "$checker" "${tmp_dir}/missing.txt" >/dev/null 2>&1; then
   echo "FAIL text missing file passed"
   failures=$((failures + 1))

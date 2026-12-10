@@ -50,7 +50,7 @@ search_disallowed_path_line_numbers() {
         }
         rest = substr(rest, RSTART + RLENGTH)
       }
-    }' "$file_path"
+    }' < "$file_path"
 }
 
 display_name() {
