@@ -175,7 +175,7 @@ describe('extractPageContent Markdown conversion', () => {
     );
     const result = extractPageContent(dom.window.document, 'https://example.com/start');
 
-    assert.ok(result.content.includes('Read [the guide](https://example.com/docs/guide/intro).'));
+    assert.ok(result.content.includes('Read [the guide](<https://example.com/docs/guide/intro>).'));
     assert.ok(result.content.includes('Same https://example.com/docs/same.'));
     assert.ok(result.content.includes('Mail contact us.'));
     assert.equal(result.content.includes('[]('), false);
@@ -183,6 +183,39 @@ describe('extractPageContent Markdown conversion', () => {
       'https://example.com/docs/guide/intro',
       'https://example.com/docs/same',
       'https://example.com/icon',
+    ]);
+  });
+
+  test('escapes inline link labels, wraps destinations, strips credentials, and preserves anchor spacing', () => {
+    const dom = createDoc(
+      `
+      <article>
+        <p>See <a href="/wiki/Foo_(bar)">Foo (bar)</a>.</p>
+        <p>Inject <a href="/safe">click ](https://evil.example) here</a>.</p>
+        <p>Auth <a href="https://user:secret@example.com/private">private doc</a>.</p>
+        <p>Click<a href="/spaced"> here </a>now</p>
+        <p>Plain<a href="mailto:test@example.com"> email </a>link</p>
+      </article>
+    `,
+      { url: 'https://example.com/page' }
+    );
+    const result = extractPageContent(dom.window.document, 'https://example.com/page');
+
+    assert.ok(result.content.includes('See [Foo (bar)](<https://example.com/wiki/Foo_(bar)>).'));
+    assert.ok(
+      result.content.includes(
+        'Inject [click \\](https://evil.example) here](<https://example.com/safe>).'
+      )
+    );
+    assert.ok(result.content.includes('Auth [private doc](<https://example.com/private>).'));
+    assert.equal(result.content.includes('secret'), false);
+    assert.ok(result.content.includes('Click [here](<https://example.com/spaced>) now'));
+    assert.ok(result.content.includes('Plain email link'));
+    assert.deepEqual(result.links, [
+      'https://example.com/wiki/Foo_(bar)',
+      'https://example.com/safe',
+      'https://example.com/private',
+      'https://example.com/spaced',
     ]);
   });
 
@@ -243,7 +276,10 @@ describe('extractPageContent Markdown conversion', () => {
 
       const htmlResult = extractPageContent();
       assert.equal(htmlResult.title, 'KB Article');
-      assert.equal(htmlResult.content, '## Section\n\nSee [details](https://example.com/kb/item).');
+      assert.equal(
+        htmlResult.content,
+        '## Section\n\nSee [details](<https://example.com/kb/item>).'
+      );
 
       dom.window.Readability = class {
         parse() {
@@ -276,7 +312,7 @@ describe('extractPageContent Markdown conversion', () => {
       assert.equal(result.title, 'Doc Title');
       assert.equal(
         result.content,
-        '## Standalone\n\nWorks with `new Function` and [links](https://example.com/ok).'
+        '## Standalone\n\nWorks with `new Function` and [links](<https://example.com/ok>).'
       );
       assert.deepEqual(result.links, ['https://example.com/ok']);
     } finally {

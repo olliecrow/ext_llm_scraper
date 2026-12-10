@@ -1,8 +1,15 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import { JSDOM } from 'jsdom';
 import { handleOffscreenMessage, installOffscreen } from '../src/offscreen/offscreen.js';
 import { createChromeMock } from './chrome-mock.js';
+
+const READABILITY_SOURCE = readFileSync(
+  new URL('../src/lib/readability.js', import.meta.url),
+  'utf8'
+);
 
 describe('offscreen downloads', () => {
   test('builds a blob from pieces for this extension and rejects other senders', async () => {
@@ -104,6 +111,46 @@ describe('offscreen downloads', () => {
       assert.deepEqual(result.links, ['https://example.com/next', 'https://example.com/rel']);
     } finally {
       globalThis.DOMParser = previousParser;
+    }
+  });
+
+  test('resolves relative links against page URL in offscreen Readability without chrome-extension URLs', () => {
+    const previousParser = globalThis.DOMParser;
+    const previousWindow = globalThis.window;
+    const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>', {
+      url: 'chrome-extension://testid/src/offscreen/offscreen.html',
+      runScripts: 'outside-only',
+    });
+    vm.runInContext(READABILITY_SOURCE, dom.getInternalVMContext());
+    globalThis.DOMParser = dom.window.DOMParser;
+    globalThis.window = dom.window;
+    try {
+      const paragraph =
+        'Detailed article content that is comfortably long enough for Readability to select as the primary readable body of this page. '.repeat(
+          4
+        );
+      const html = `<!DOCTYPE html><html><head><title>Offscreen Article</title></head><body><article><h1>Guide</h1><p>${paragraph}</p><p>Read the <a href="/docs/guide">relative guide link</a> for more details.</p></article></body></html>`;
+
+      const result = handleOffscreenMessage(
+        { action: 'parse-html', html, url: 'https://example.com/blog/post' },
+        { id: 'ext-id' },
+        'ext-id'
+      );
+
+      assert.equal(result.title, 'Offscreen Article');
+      assert.ok(
+        result.content.includes('[relative guide link](<https://example.com/docs/guide>)'),
+        `Unexpected content: ${result.content}`
+      );
+      assert.equal(result.content.includes('chrome-extension://'), false);
+      assert.deepEqual(result.links, ['https://example.com/docs/guide']);
+    } finally {
+      globalThis.DOMParser = previousParser;
+      if (previousWindow === undefined) {
+        delete globalThis.window;
+      } else {
+        globalThis.window = previousWindow;
+      }
     }
   });
 

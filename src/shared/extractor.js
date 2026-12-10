@@ -39,10 +39,27 @@ export function extractPageContent(
     }
     try {
       const absolute = new URL(href, baseUrl || undefined);
-      return ['http:', 'https:'].includes(absolute.protocol) ? absolute.href : '';
+      if (!['http:', 'https:'].includes(absolute.protocol)) {
+        return '';
+      }
+      absolute.username = '';
+      absolute.password = '';
+      return absolute.href;
     } catch {
       return '';
     }
+  }
+
+  function escapeLinkLabel(text) {
+    return text.replace(/\\/g, '\\\\').replace(/[[\]]/g, '\\$&');
+  }
+
+  function encodeLinkDestination(url) {
+    return url
+      .replace(/\\/g, '%5C')
+      .replace(/</g, '%3C')
+      .replace(/>/g, '%3E')
+      .replace(/\s/g, '%20');
   }
 
   function isSkippedElement(node) {
@@ -166,7 +183,7 @@ export function extractPageContent(
         continue;
       }
       if (child.nodeType === 3) {
-        if (!out || out.endsWith('\n')) {
+        if ((!out && !ctx.preserveLeading) || out.endsWith('\n')) {
           part = part.replace(/^[ \t]+/, '');
         } else if (out.endsWith(' ') && part.startsWith(' ')) {
           part = part.replace(/^ +/, '');
@@ -185,7 +202,7 @@ export function extractPageContent(
     let currentInline = '';
 
     const flushInline = () => {
-      const cleaned = cleanupMarkdown(currentInline);
+      const cleaned = cleanupMarkdown(currentInline).trim();
       if (cleaned) {
         inlineParts.push(cleaned);
       }
@@ -460,25 +477,31 @@ export function extractPageContent(
 
     if (tag === 'A') {
       const href = node.getAttribute('href');
-      const label = cleanupMarkdown(serializeChildren(node, baseUrl, ctx))
+      const rawInner = serializeChildren(node, baseUrl, { ...ctx, preserveLeading: true });
+      const lead = /^\s/.test(rawInner) ? ' ' : '';
+      const trail = /\s$/.test(rawInner) ? ' ' : '';
+      const label = cleanupMarkdown(rawInner)
         .replace(/\s*\n+\s*/g, ' ')
         .trim();
       const resolved = href ? absoluteHttpUrl(href, baseUrl) : '';
       if (!resolved) {
-        return label;
+        return label ? `${lead}${label}${trail}` : '';
       }
       if (!label) {
         return '';
       }
-      return label === resolved ? resolved : `[${label}](${resolved})`;
+      if (label === resolved) {
+        return `${lead}${resolved}${trail}`;
+      }
+      return `${lead}[${escapeLinkLabel(label)}](<${encodeLinkDestination(resolved)}>)${trail}`;
     }
 
     if (tag === 'STRONG' || tag === 'B') {
-      return wrapInline(serializeChildren(node, baseUrl, ctx), '**');
+      return wrapInline(serializeChildren(node, baseUrl, { ...ctx, preserveLeading: true }), '**');
     }
 
     if (tag === 'EM' || tag === 'I') {
-      return wrapInline(serializeChildren(node, baseUrl, ctx), '*');
+      return wrapInline(serializeChildren(node, baseUrl, { ...ctx, preserveLeading: true }), '*');
     }
 
     if (tag === 'BR') {
@@ -490,7 +513,7 @@ export function extractPageContent(
     }
 
     if (BLOCK_TAGS.has(tag)) {
-      const inner = serializeChildren(node, baseUrl, ctx).trim();
+      const inner = serializeChildren(node, baseUrl, { ...ctx, preserveLeading: false }).trim();
       return inner ? `\n\n${inner}\n\n` : '';
     }
 
@@ -524,7 +547,21 @@ export function extractPageContent(
   try {
     const Reader = typeof window === 'undefined' ? undefined : window.Readability;
     if (Reader) {
-      const parsed = new Reader(rootDocument.cloneNode(true)).parse();
+      const docClone = rootDocument.cloneNode(true);
+      if (baseUrl && typeof docClone.createElement === 'function') {
+        const existingBase = docClone.querySelector?.('base[href]');
+        if (existingBase) {
+          existingBase.setAttribute('href', baseUrl);
+        } else {
+          const baseEl = docClone.createElement('base');
+          baseEl.setAttribute('href', baseUrl);
+          const target = docClone.head || docClone.documentElement;
+          if (target) {
+            target.insertBefore(baseEl, target.firstChild);
+          }
+        }
+      }
+      const parsed = new Reader(docClone).parse();
       if (parsed) {
         let markdown = '';
         if (parsed.content) {
