@@ -1311,7 +1311,7 @@ describe('extractPageContent', () => {
   });
 
   test('uses body text as the last content fallback', () => {
-    withDom('<section>No main content</section>', () => {
+    withDom('<section></section>', () => {
       document.body.innerText = 'Body text fallback';
 
       const result = extractPageContent();
